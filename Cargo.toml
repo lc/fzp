@@ -3,8 +3,13 @@ name = "fzp"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
-description = "Fast, standalone fzf-compatible fuzzy finder in pure Rust"
+description = "Interactive command-line fuzzy finder for files and text"
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/lc/fzp"
+homepage = "https://github.com/lc/fzp"
+keywords = ["fuzzy", "fzf", "cli", "tui", "search"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 # Zero external crate dependencies.

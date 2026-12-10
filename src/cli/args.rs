@@ -568,61 +568,100 @@ fn parse_walker_skip(val: &str) -> Vec<Vec<u8>> {
 
 pub fn print_help() {
     print!(
-        "fzp {VERSION} - pure-Rust fuzzy finder\n\n\
-USAGE:\n    fzp [OPTIONS]\n\n\
-SEARCH:\n\
-    -f, --filter=QUERY       Print matches for QUERY and exit (non-interactive)\n\
-    -q, --query=STR          Initial interactive query\n\
-    -e, --exact              Enable exact-match by default\n\
-    +e, --no-exact           Disable exact-match by default\n\
-    -x, --extended           Enable extended-search syntax (default)\n\
-    +x, --no-extended        Disable extended-search syntax\n\
-    -i, --ignore-case        Case-insensitive match\n\
-    +i, --no-ignore-case     Case-sensitive match\n\
-        --smart-case         Smart-case match (default)\n\
-        --literal            Do not normalize latin script letters\n\
-        --scheme=SCHEME      Scoring scheme [default|path|history]\n\
-        --tiebreak=CRI[,..]  Tiebreak criteria [length|pathname|begin|end|index]\n\
-    +s, --no-sort            Do not sort matches\n\
-        --sort               Sort matches (default)\n\
-        --tac                Reverse the order of input\n\
-    -d, --delimiter=STR      Field delimiter for --nth / --with-nth\n\
-        --nth=N[,..]         Limit search scope to selected fields\n\
-        --with-nth=N[,..]    Transform displayed/searchable fields\n\n\
-FILESYSTEM WALKER:\n\
-        --walker=OPTS        [file][,dir][,follow][,hidden] (default: file,follow,hidden)\n\
-        --walker-root=DIR    Directory root(s) to traverse (default: .)\n\
-        --walker-skip=DIRS   Comma-separated directory names to skip (default: .git,node_modules)\n\
-        --walker-threads=N   Override OS-tuned walker concurrency\n\
-        --threads=N          Override matcher thread concurrency\n\n\
-INTERFACE & PREVIEW:\n\
-    -m, --multi              Enable multi-select (Tab / Shift-Tab)\n\
-    +m, --no-multi           Disable multi-select\n\
-    -1, --select-1           Auto-select if single match\n\
-    -0, --exit-0             Exit immediately if no matches\n\
-        --height=[~]HEIGHT[%] Display below cursor instead of fullscreen\n\
-        --min-height=N       Minimum height when --height is given in percent\n\
-        --layout=LAYOUT      Layout [default|reverse]\n\
-        --reverse            Top-down prompt layout\n\
-        --border[=STYLE]     Draw border [rounded|sharp|bold|double|horizontal|vertical|top|bottom|left|right|none]\n\
-        --ansi               Enable processing of ANSI color codes\n\
-        --no-color           Disable ANSI colors\n\
-        --prompt=STR         Prompt string (default: '> ')\n\
-        --header=STR         Static header text\n\
-        --header-lines=N     Treat first N input lines as non-matchable header\n\
-        --preview=CMD        Command to preview highlighted line\n\
-        --preview-window=OPT Preview window geometry and behavior\n\
-        --bind=BINDINGS      Custom key and event bindings\n\
-        --expect=KEYS        Comma-separated keys that complete fzp and print the key\n\n\
-I/O & SHELL:\n\
-        --read0              Read NUL-delimited input\n\
-        --print0             Print NUL-delimited output\n\
-        --print-query        Print query as the first output line\n\
-        --zsh                Print zsh keybinding integration script\n\
-        --bash               Print bash keybinding integration script\n\
-        --fish               Print fish keybinding integration script\n\
-    -h, --help               Show this help\n\
-        --version            Show version\n"
+        r#"fzp {VERSION} - interactive fuzzy finder for files and text
+
+Type to narrow a list, then press Enter to print your selection.
+Reads piped/redirected input; otherwise lists files under the current directory.
+Use --filter to print matches without opening the interactive interface.
+
+USAGE:
+    fzp [OPTIONS]
+    COMMAND | fzp [OPTIONS]
+
+EXAMPLES:
+    fzp                                  Pick a file in the current directory
+    git ls-files | fzp                    Pick a tracked file
+    fzp --walker-root src -f '.rs$'        Print matching paths under src
+    fzp --preview 'cat {{}}'                Preview the highlighted file
+
+KEYS:
+    Type to search; Up/Down to move; Enter to accept; Esc/Ctrl-C to cancel.
+    With --multi, Tab/Shift-Tab toggle selection and move down/up.
+
+SEARCH:
+    -f, --filter=QUERY       Print matches for QUERY and exit (non-interactive)
+    -q, --query=STR          Initial interactive query
+    -e, --exact              Use exact substring matching by default
+    +e, --no-exact           Disable exact-match by default
+    -x, --extended           Enable extended-search syntax (default)
+    +x, --no-extended        Disable extended-search syntax
+    -i, --ignore-case        Case-insensitive match
+    +i, --no-ignore-case     Case-sensitive match
+        --smart-case         Smart-case match (default)
+        --literal            Do not normalize latin script letters
+        --scheme=SCHEME      Scoring scheme [default|path|history]
+        --tiebreak=CRI[,..]  Tiebreak criteria [length|pathname|begin|end|index]
+    +s, --no-sort            Do not sort matches
+        --sort               Sort matches (default)
+        --tac                Reverse the order of input
+    -d, --delimiter=STR      Field delimiter for --nth / --with-nth
+        --nth=N[,..]         Limit search scope to selected fields
+        --with-nth=N[,..]    Transform displayed/searchable fields
+
+FILESYSTEM WALKER:
+        --walker=OPTS        [file][,dir][,follow][,hidden] (default: file,follow,hidden)
+        --walker-root DIR... Traverse these roots instead of stdin (default: .)
+        --walker-skip=DIRS   Comma-separated directory names to skip (default: .git,node_modules)
+        --walker-threads=N   Override OS-tuned walker concurrency
+        --threads=N          Override matcher thread concurrency
+
+INTERFACE & PREVIEW:
+    -m, --multi              Enable multi-select (Tab / Shift-Tab)
+    +m, --no-multi           Disable multi-select
+    -1, --select-1           Auto-select if single match
+    -0, --exit-0             Exit immediately if no matches
+        --height=[~]HEIGHT[%] Display below cursor instead of fullscreen
+        --min-height=N       Minimum height when --height is given in percent
+        --layout=LAYOUT      Layout [default|reverse]
+        --reverse            Top-down prompt layout
+        --border[=STYLE]     Draw border [rounded|sharp|bold|double|horizontal|vertical|top|bottom|left|right|none]
+        --ansi               Enable processing of ANSI color codes
+        --no-color           Disable ANSI colors
+        --prompt=STR         Prompt string (default: '> ')
+        --header=STR         Static header text
+        --header-lines=N     Treat first N input lines as non-matchable header
+        --preview=CMD        Command to preview highlighted line
+        --preview-window=OPT Preview window geometry and behavior
+        --bind=BINDINGS      Custom key and event bindings
+        --expect=KEYS        Comma-separated keys that complete fzp and print the key
+
+I/O & SHELL:
+        --read0              Read NUL-delimited input
+        --print0             Print NUL-delimited output
+        --print-query        Print query as the first output line
+        --zsh                Print zsh keybinding integration script
+        --bash               Print bash keybinding integration script
+        --fish               Print fish keybinding integration script
+    -h, --help               Show this help
+        --version            Show version
+
+QUERY SYNTAX (quote queries passed through the shell):
+    term  fuzzy match      'term  exact substring      ^term  prefix
+    term$ suffix           !term  exclude substring   a b    AND
+    a | b OR               ^term$ exact full line
+
+ENVIRONMENT:
+    FZP_DEFAULT_OPTS       Default options; command-line options take precedence
+    FZP_DEFAULT_COMMAND    Input command when stdin is a terminal and no explicit
+                           --walker-root is given (also applies to --filter)
+    Falls back to FZF_DEFAULT_OPTS / FZF_DEFAULT_COMMAND when unset.
+    Set FZP_DEFAULT_OPTS='' to ignore inherited fzf options.
+
+EXIT STATUS:
+    0 match/selected; 1 no match; 2 error; 130 canceled
+
+Supports a subset of fzf options; see README.md for compatibility limits.
+"#
     );
 }
 
