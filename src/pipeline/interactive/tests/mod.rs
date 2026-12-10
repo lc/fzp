@@ -1,6 +1,9 @@
 //! Shared headless test harness and submodule declarations for interactive controller tests.
 
 mod actions_and_keys;
+mod cache_and_search;
+#[cfg(unix)]
+mod concurrency;
 mod lifecycle;
 mod preview_and_layout;
 
@@ -298,4 +301,44 @@ fn make_batch(lines: &[&str]) -> WalkedBatch {
         batch.spans.push((off, line.len() as u32));
     }
     batch
+}
+
+fn make_static_state(
+    bytes: Vec<u8>,
+    query: &str,
+    term_size: TermSize,
+    search_cfg: &crate::domain::SearchConfig,
+    ui_cfg: &crate::domain::InteractiveConfig,
+) -> super::state::SessionState {
+    use crate::ports::QueryCompiler;
+    let (snapshot, header_lines) = crate::ingest::CorpusArena::from_bytes(bytes).into_snapshot(
+        search_cfg.delimiter,
+        search_cfg.header_lines,
+        0,
+    );
+    let tiebreaks = search_cfg.effective_tiebreaks(ui_cfg.explicit_tiebreak);
+    let search = super::search::SearchCore::new(
+        Arc::new(FzfQueryCompiler),
+        Arc::new(FzfV2Evaluator),
+        Arc::new(TopKRanker),
+        search_cfg.clone(),
+        tiebreaks,
+        1,
+    );
+    let plan = FzfQueryCompiler.compile(query, search_cfg);
+    let mut state = super::state::SessionState::new(
+        super::state::InitialInput {
+            snapshot,
+            header_lines,
+            rx: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        search,
+        plan,
+        term_size,
+        ui_cfg,
+    );
+    state.query = query.to_string();
+    state.cursor_byte = state.query.len();
+    state
 }

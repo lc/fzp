@@ -1,5 +1,5 @@
 /// Kind of individual query term in `fzf` extended-search syntax.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TermKind {
     /// Fuzzy subsequence match (default).
     Fuzzy,
@@ -16,7 +16,7 @@ pub enum TermKind {
 }
 
 /// A compiled atomic search term.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Term {
     pub kind: TermKind,
     pub inverse: bool,
@@ -33,14 +33,14 @@ pub struct Term {
 }
 
 /// A disjunction (OR) of terms: matches iff ANY term in `terms` matches.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OrClause {
     pub terms: Vec<Term>,
 }
 
 /// A compiled query plan in Conjunctive Normal Form:
 /// Matches iff EVERY `OrClause` in `clauses` matches (AND of ORs).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct QueryPlan {
     pub clauses: Vec<OrClause>,
     pub literal: bool,
@@ -52,6 +52,17 @@ impl QueryPlan {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.clauses.is_empty()
+    }
+
+    /// True iff the plan is non-empty and every term in every clause is negated (`!term`),
+    /// guaranteeing every match has `score == 0` and zero positive match span.
+    #[inline]
+    pub fn is_pure_negation(&self) -> bool {
+        !self.clauses.is_empty()
+            && self
+                .clauses
+                .iter()
+                .all(|c| !c.terms.is_empty() && c.terms.iter().all(|t| t.inverse))
     }
 
     /// True if the query is a single positive non-inverted fuzzy term (the hottest case).

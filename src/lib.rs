@@ -1,4 +1,4 @@
-//! `fzp`: pure-Rust `fzf`-compatible fuzzy finder.
+//! `fzp`: interactive command-line fuzzy finder for files and text.
 //!
 //! Module layout:
 //!
@@ -11,7 +11,7 @@
 //!
 //! Execution paths (selected in `cli::run_from_env`):
 //! 1. `-f` on seekable regular-file stdin: `MAP_SHARED` mmap -> parallel work-stealing scan
-//!    -> radix rank -> pipelined wave emit.
+//!    -> parallel radix rank -> buffered emit.
 //! 2. `-f` on piped/stream stdin: persistent worker pool over 1 MiB slabs -> rank -> emit.
 //! 3. `-f` live filesystem walk (`--walker-root` / TTY stdin): parallel directory walker
 //!    with prefix pruning -> score -> rank -> emit.

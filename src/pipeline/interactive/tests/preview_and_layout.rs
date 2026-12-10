@@ -1,4 +1,3 @@
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use crate::domain::{
@@ -6,19 +5,19 @@ use crate::domain::{
     PreviewSpec, PreviewWindowSpec, SearchConfig,
 };
 use crate::ingest::CorpusArena;
-use crate::matcher::{FzfQueryCompiler, FzfV2Evaluator};
 use crate::ports::{
-    ActionExecutor, KeyCode, PreviewSnapshot, QueryCompiler, ScreenMode, TermEvent, TermSize,
-    TerminalBackend,
+    ActionExecutor, KeyCode, PreviewSnapshot, ScreenMode, TermEvent, TermSize, TerminalBackend,
 };
 
+use super::super::cache::CACHED_TOPK_MAX_ITEMS;
 use super::super::preview_sync::{preview_max_scroll, preview_template_deps, PreviewDeps};
-use super::super::query::{index_static_corpus, recompute_matches};
+use super::super::query::recompute_matches;
 use super::super::state::{
-    compute_frame_geometry, resolve_screen_mode, update_adaptive_height, InitialInput, SessionCtx,
-    SessionState,
+    compute_frame_geometry, resolve_screen_mode, update_adaptive_height, SessionCtx,
 };
-use super::{make_controller, RecordingExecutor, RecordingPreviewRunner, ScriptedBackend};
+use super::{
+    make_controller, make_static_state, RecordingExecutor, RecordingPreviewRunner, ScriptedBackend,
+};
 
 #[test]
 fn preview_scroll_monotonic_overflow_safe_hidden_guard_and_follow_override() {
@@ -54,29 +53,14 @@ fn preview_scroll_monotonic_overflow_safe_hidden_guard_and_follow_override() {
         },
     ]);
     let mut ctrl = make_controller().with_preview_runner(Box::new(runner));
-    let corpus = CorpusArena::from_bytes(b"alpha\n".to_vec());
-    let (all_spans, header_lines) = index_static_corpus(&corpus, &search_cfg);
-    let mut state = SessionState::new(
-        InitialInput {
-            arena: corpus,
-            all_spans,
-            header_lines,
-            rx: None,
-            stream_done: true,
-            cancel: Arc::new(AtomicBool::new(false)),
-        },
-        FzfQueryCompiler.compile("", &search_cfg),
+    let mut state = make_static_state(
+        b"alpha\n".to_vec(),
+        "",
         TermSize { cols: 80, rows: 12 },
+        &search_cfg,
         &ui_cfg,
     );
-    let mut hits = 0usize;
-    recompute_matches(
-        &mut state,
-        &FzfQueryCompiler,
-        &FzfV2Evaluator,
-        &ctx,
-        &mut hits,
-    );
+    recompute_matches(&mut state, CACHED_TOPK_MAX_ITEMS);
 
     let preview_rows = 10usize;
     assert_eq!(preview_max_scroll(30, preview_rows), 20);
@@ -156,6 +140,7 @@ fn preview_sync_avoids_respawn_without_query_placeholder_and_runs_on_zero_matche
         PreviewDeps {
             uses_query: false,
             uses_selected: false,
+            uses_current: true,
         }
     );
     assert_eq!(
@@ -163,6 +148,7 @@ fn preview_sync_avoids_respawn_without_query_placeholder_and_runs_on_zero_matche
         PreviewDeps {
             uses_query: true,
             uses_selected: false,
+            uses_current: true,
         }
     );
     assert_eq!(
@@ -170,6 +156,7 @@ fn preview_sync_avoids_respawn_without_query_placeholder_and_runs_on_zero_matche
         PreviewDeps {
             uses_query: false,
             uses_selected: true,
+            uses_current: false,
         }
     );
 
@@ -319,30 +306,14 @@ fn adaptive_height_vertical_preview_math_and_resize_or_execute_resync() {
 
     let mut tty_pct = ScriptedBackend::from_events(80, 30, []);
     tty_pct.set_screen_mode(resolve_screen_mode(30, &ui_pct));
-    let corpus = CorpusArena::from_bytes(corpus_bytes.clone());
-    let (all_spans, header_lines) = index_static_corpus(&corpus, &search_cfg);
-    let mut state = SessionState::new(
-        InitialInput {
-            arena: corpus,
-            all_spans,
-            header_lines,
-            rx: None,
-            stream_done: true,
-            cancel: Arc::new(AtomicBool::new(false)),
-        },
-        FzfQueryCompiler.compile("", &search_cfg),
+    let mut state = make_static_state(
+        corpus_bytes.clone(),
+        "",
         TermSize { cols: 80, rows: 30 },
+        &search_cfg,
         &ui_pct,
     );
-    let ctx = SessionCtx::new(&search_cfg, &ui_pct);
-    let mut hits = 0usize;
-    recompute_matches(
-        &mut state,
-        &FzfQueryCompiler,
-        &FzfV2Evaluator,
-        &ctx,
-        &mut hits,
-    );
+    recompute_matches(&mut state, CACHED_TOPK_MAX_ITEMS);
     update_adaptive_height(&mut state, &mut tty_pct, &ui_pct).unwrap();
     assert_eq!(tty_pct.adaptive_row_calls, vec![8]);
     let geom = compute_frame_geometry(&state, &tty_pct, &ui_pct);

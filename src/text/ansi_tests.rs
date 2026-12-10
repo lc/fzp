@@ -408,4 +408,65 @@ fn apply_with_nth_ansi_into_skips_sgr_osc_and_leading_ansi_while_carrying_sgr() 
     );
     assert!(out_raw.is_empty());
     assert!(out_stripped.is_empty());
+
+    // UTF-8 CharClass parity with `fields::apply_with_nth_into`: multi-byte '漢' is a single
+    // non-digit delimiter, NOT 3 single-byte delimiters.
+    let mut non_digits: Vec<u8> = (0u8..=255).filter(|b| !b.is_ascii_digit()).collect();
+    non_digits.sort_unstable();
+    let delim = FieldDelimiter::CharClass(non_digits);
+    apply_with_nth_ansi_into(
+        "漢1b".as_bytes(),
+        &delim,
+        &[field_idx(2)],
+        &mut out_raw,
+        &mut out_stripped,
+    );
+    assert_eq!(out_stripped, b"1b");
+    assert_eq!(out_raw, b"1b");
+
+    // ANSI-styled version matches stripped output identically and carries active SGR.
+    // Here `'b'` is itself a trailing non-digit delimiter, so `\x1b[0m` sits in empty token 3.
+    apply_with_nth_ansi_into(
+        "\x1b[31m漢1b\x1b[0m".as_bytes(),
+        &delim,
+        &[field_idx(2)],
+        &mut out_raw,
+        &mut out_stripped,
+    );
+    assert_eq!(out_stripped, b"1b");
+    assert_eq!(out_raw, b"\x1b[31m1b");
+
+    // When token 2 is the final token (`"漢12"`), trailing `\x1b[0m` stays attached to token 2.
+    apply_with_nth_ansi_into(
+        "\x1b[31m漢12\x1b[0m".as_bytes(),
+        &delim,
+        &[field_idx(2)],
+        &mut out_raw,
+        &mut out_stripped,
+    );
+    assert_eq!(out_stripped, b"12");
+    assert_eq!(out_raw, b"\x1b[31m12\x1b[0m");
+
+    // Invalid UTF-8 bytes straddling an ANSI escape survive stripping and SGR carry without panic.
+    let straddling = b"\xc3\x1b[31m\xa9:tail\x1b[0m";
+    apply_with_nth_ansi_into(
+        straddling,
+        &FieldDelimiter::Byte(b':'),
+        &[field_idx(2)],
+        &mut out_raw,
+        &mut out_stripped,
+    );
+    assert_eq!(out_stripped, b"tail");
+    assert_eq!(out_raw, b"\x1b[31mtail\x1b[0m");
+
+    // Consecutive escapes at token boundary belong to the upcoming token.
+    apply_with_nth_ansi_into(
+        b"a;\x1b[1m\x1b[32mb;c",
+        &FieldDelimiter::Byte(b';'),
+        &[field_idx(1), field_idx(3)],
+        &mut out_raw,
+        &mut out_stripped,
+    );
+    assert_eq!(out_stripped, b"a;c");
+    assert_eq!(out_raw, b"a;\x1b[1;32mc");
 }

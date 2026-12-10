@@ -1,17 +1,20 @@
-//! `--bind` event dispatch, default key handling, selection, and subprocess
-//! action helpers for interactive sessions.
+//! `--bind` event dispatch, default key handling, causal `SyncNeed` barriers, selection,
+//! and subprocess action helpers for interactive sessions.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::domain::{BindAction, BindEvent, InteractiveConfig, LayoutMode};
-use crate::ports::{KeyCode, ResultRanker, TerminalBackend};
+use crate::ports::{KeyCode, TerminalBackend};
+use crate::text::placeholder::template_dependencies;
 
 use super::super::render::{compute_list_rows, compute_preview_rows};
+use super::cache::CACHED_TOPK_MAX_ITEMS;
+use super::engine::SessionEngine;
 use super::query::{
     collect_accepted_items, ensure_ranked_at, expand_for_state, handle_query_edit_key,
-    recompute_matches,
+    recompute_matches, satisfy_sync_need, SyncNeed,
 };
 use super::{FrameGeometry, InteractiveController, InteractiveOutcome, SessionCtx, SessionState};
 
@@ -29,6 +32,63 @@ pub(super) fn find_binding<'a>(
         .rev()
         .find(|b| &b.event == event)
         .map(|b| b.actions.as_slice())
+}
+
+/// Computes the exact causal freshness barrier required before executing `action`.
+fn sync_need_for_action(
+    action: &BindAction,
+    state: &SessionState,
+    ctx: &SessionCtx<'_>,
+    list_rows: usize,
+) -> SyncNeed {
+    match action {
+        BindAction::Abort
+        | BindAction::Cancel
+        | BindAction::ClearQuery
+        | BindAction::ClearSelection
+        | BindAction::ChangePrompt(_)
+        | BindAction::TogglePreview
+        | BindAction::PreviewUp(_)
+        | BindAction::PreviewDown(_)
+        | BindAction::PreviewPageUp
+        | BindAction::PreviewPageDown
+        | BindAction::PreviewHalfPageUp
+        | BindAction::PreviewHalfPageDown
+        | BindAction::PreviewTop
+        | BindAction::PreviewBottom => SyncNeed::None,
+        BindAction::Accept | BindAction::AcceptNonEmpty => {
+            if ctx.ui_cfg.multi && !state.selected_order.is_empty() {
+                SyncNeed::None
+            } else {
+                SyncNeed::FreshTop(state.cursor_pos.saturating_add(1))
+            }
+        }
+        BindAction::Up
+        | BindAction::Down
+        | BindAction::PageUp
+        | BindAction::PageDown
+        | BindAction::HalfPageUp
+        | BindAction::HalfPageDown
+        | BindAction::Top => SyncNeed::FreshTop(state.cursor_pos.saturating_add(list_rows).max(1)),
+        BindAction::Bottom | BindAction::SelectAll | BindAction::ToggleAll => SyncNeed::FreshFull,
+        BindAction::Toggle | BindAction::ToggleDown | BindAction::ToggleUp => {
+            SyncNeed::FreshTop(state.cursor_pos.saturating_add(1))
+        }
+        BindAction::DeselectAll => SyncNeed::FreshTop(1),
+        BindAction::Execute(tpl)
+        | BindAction::ExecuteSilent(tpl)
+        | BindAction::Become(tpl)
+        | BindAction::Reload(tpl) => {
+            let deps = template_dependencies(tpl);
+            let needs_current =
+                deps.uses_current || (deps.uses_selected && state.selected_order.is_empty());
+            if needs_current {
+                SyncNeed::FreshTop(state.cursor_pos.saturating_add(1))
+            } else {
+                SyncNeed::None
+            }
+        }
+    }
 }
 
 impl InteractiveController {
@@ -52,9 +112,12 @@ impl InteractiveController {
         backend: &mut dyn TerminalBackend,
         ctx: &SessionCtx<'_>,
     ) -> io::Result<Option<InteractiveOutcome>> {
+        if !state.is_settled() {
+            return Ok(None);
+        }
         if state.need_result_events {
-            let waiting_for_initial_data = !state.stream_done
-                && state.all_spans.is_empty()
+            let waiting_for_initial_data = !state.stream_done()
+                && state.snapshot.total_items() == 0
                 && state.query == ctx.ui_cfg.initial_query;
             state.need_result_events = false;
 
@@ -64,8 +127,8 @@ impl InteractiveController {
                 {
                     return Ok(Some(out));
                 }
-                if state.stream_done {
-                    let count_event = match state.matches.len() {
+                if state.stream_done() && state.is_settled() {
+                    let count_event = match state.active_matches.len() {
                         0 => Some(BindEvent::Zero),
                         1 => Some(BindEvent::One),
                         _ => None,
@@ -79,14 +142,20 @@ impl InteractiveController {
             }
         }
 
-        if state.cursor_pos >= state.matches.len() {
-            state.cursor_pos = state.matches.len().saturating_sub(1);
+        if !state.is_settled() {
+            return Ok(None);
         }
-        if !state.matches.is_empty() {
-            ensure_ranked_at(state, state.cursor_pos, self.ranker.as_ref(), ctx);
+        let total = state.active_matches.len();
+        if state.cursor_pos >= total {
+            state.cursor_pos = total.saturating_sub(1);
+        }
+        if total > 0 {
+            ensure_ranked_at(state, state.cursor_pos);
         }
 
-        let cur_focus = state.matches.get(state.cursor_pos).map(|m| m.item_index);
+        let cur_focus = state
+            .active_matches
+            .seq_at(state.cursor_pos, ctx.search_cfg.tac);
         if cur_focus != state.last_focus_index {
             state.last_focus_index = cur_focus;
             if cur_focus.is_some() {
@@ -120,22 +189,44 @@ impl InteractiveController {
                 }
             }
             KeyCode::Enter => {
+                if !ctx.ui_cfg.multi || state.selected_order.is_empty() {
+                    satisfy_sync_need(
+                        state,
+                        SyncNeed::FreshTop(state.cursor_pos.saturating_add(1)),
+                    )?;
+                }
                 if !state.has_accepted_items(ctx.ui_cfg) {
                     return Ok(Some(InteractiveOutcome::NoMatch));
                 }
-                let items = collect_accepted_items(state, ctx, self.ranker.as_ref());
+                let items = collect_accepted_items(state, ctx);
                 return Ok(Some(InteractiveOutcome::Selected(items)));
             }
             KeyCode::Up | KeyCode::CtrlK | KeyCode::CtrlP => {
+                satisfy_sync_need(
+                    state,
+                    SyncNeed::FreshTop(state.cursor_pos.saturating_add(geom.list_rows).max(1)),
+                )?;
                 move_cursor(state, ctx.ui_cfg.layout, 1, CursorDir::Up);
             }
             KeyCode::Down | KeyCode::CtrlJ | KeyCode::CtrlN => {
+                satisfy_sync_need(
+                    state,
+                    SyncNeed::FreshTop(state.cursor_pos.saturating_add(geom.list_rows).max(1)),
+                )?;
                 move_cursor(state, ctx.ui_cfg.layout, 1, CursorDir::Down);
             }
             KeyCode::PageUp => {
+                satisfy_sync_need(
+                    state,
+                    SyncNeed::FreshTop(state.cursor_pos.saturating_add(geom.list_rows).max(1)),
+                )?;
                 move_cursor(state, ctx.ui_cfg.layout, geom.list_rows, CursorDir::Up);
             }
             KeyCode::PageDown => {
+                satisfy_sync_need(
+                    state,
+                    SyncNeed::FreshTop(state.cursor_pos.saturating_add(geom.list_rows).max(1)),
+                )?;
                 move_cursor(state, ctx.ui_cfg.layout, geom.list_rows, CursorDir::Down);
             }
             KeyCode::ShiftUp => {
@@ -150,14 +241,22 @@ impl InteractiveController {
                 );
             }
             KeyCode::Tab => {
-                if ctx.ui_cfg.multi && !state.matches.is_empty() {
-                    toggle_current(state, self.ranker.as_ref(), ctx);
+                satisfy_sync_need(
+                    state,
+                    SyncNeed::FreshTop(state.cursor_pos.saturating_add(1)),
+                )?;
+                if ctx.ui_cfg.multi && !state.active_matches.is_empty() {
+                    toggle_current(state, ctx);
                     move_cursor(state, ctx.ui_cfg.layout, 1, CursorDir::Down);
                 }
             }
             KeyCode::BackTab => {
-                if ctx.ui_cfg.multi && !state.matches.is_empty() {
-                    toggle_current(state, self.ranker.as_ref(), ctx);
+                satisfy_sync_need(
+                    state,
+                    SyncNeed::FreshTop(state.cursor_pos.saturating_add(1)),
+                )?;
+                if ctx.ui_cfg.multi && !state.active_matches.is_empty() {
+                    toggle_current(state, ctx);
                     move_cursor(state, ctx.ui_cfg.layout, 1, CursorDir::Up);
                 }
             }
@@ -171,28 +270,16 @@ impl InteractiveController {
         Ok(None)
     }
 
-    fn on_query_changed(
+    pub(super) fn on_query_changed(
         &mut self,
         state: &mut SessionState,
         backend: &mut dyn TerminalBackend,
         ctx: &SessionCtx<'_>,
         depth: usize,
     ) -> io::Result<Option<InteractiveOutcome>> {
-        state.prev_match_spans.clear();
-        state
-            .prev_match_spans
-            .extend(state.matches.iter().map(|m| m.span()));
-        let next_plan = self.compiler.compile(&state.query, ctx.search_cfg);
-        let old_plan = std::mem::replace(&mut state.current_plan, next_plan);
-        state.prev_plan = Some(old_plan);
-
-        recompute_matches(
-            state,
-            self.compiler.as_ref(),
-            self.evaluator.as_ref(),
-            ctx,
-            &mut self.refinement_cache_hits,
-        );
+        state.current_plan = self.compiler.compile(&state.query, ctx.search_cfg);
+        state.desired_version.request_gen = state.desired_version.request_gen.wrapping_add(1);
+        recompute_matches(state, CACHED_TOPK_MAX_ITEMS);
         state.cursor_pos = 0;
         state.scroll_offset = 0;
         state.dirty = true;
@@ -233,6 +320,8 @@ impl InteractiveController {
                 state.preview_hidden,
             );
 
+            satisfy_sync_need(state, sync_need_for_action(action, state, ctx, list_rows))?;
+
             match action {
                 BindAction::Abort => return Ok(Some(InteractiveOutcome::Aborted)),
                 BindAction::Cancel => {
@@ -249,12 +338,12 @@ impl InteractiveController {
                     if !state.has_accepted_items(ctx.ui_cfg) {
                         return Ok(Some(InteractiveOutcome::NoMatch));
                     }
-                    let items = collect_accepted_items(state, ctx, self.ranker.as_ref());
+                    let items = collect_accepted_items(state, ctx);
                     return Ok(Some(InteractiveOutcome::Selected(items)));
                 }
                 BindAction::AcceptNonEmpty => {
                     if state.has_accepted_items(ctx.ui_cfg) {
-                        let items = collect_accepted_items(state, ctx, self.ranker.as_ref());
+                        let items = collect_accepted_items(state, ctx);
                         return Ok(Some(InteractiveOutcome::Selected(items)));
                     }
                 }
@@ -287,29 +376,29 @@ impl InteractiveController {
                     state.dirty = true;
                 }
                 BindAction::Bottom => {
-                    state.cursor_pos = state.matches.len().saturating_sub(1);
+                    state.cursor_pos = state.active_matches.len().saturating_sub(1);
                     state.dirty = true;
                 }
                 BindAction::Toggle => {
-                    if ctx.ui_cfg.multi && !state.matches.is_empty() {
-                        toggle_current(state, self.ranker.as_ref(), ctx);
+                    if ctx.ui_cfg.multi && !state.active_matches.is_empty() {
+                        toggle_current(state, ctx);
                     }
                 }
                 BindAction::ToggleDown => {
-                    if ctx.ui_cfg.multi && !state.matches.is_empty() {
-                        toggle_current(state, self.ranker.as_ref(), ctx);
+                    if ctx.ui_cfg.multi && !state.active_matches.is_empty() {
+                        toggle_current(state, ctx);
                         move_cursor(state, ctx.ui_cfg.layout, 1, CursorDir::Down);
                     }
                 }
                 BindAction::ToggleUp => {
-                    if ctx.ui_cfg.multi && !state.matches.is_empty() {
-                        toggle_current(state, self.ranker.as_ref(), ctx);
+                    if ctx.ui_cfg.multi && !state.active_matches.is_empty() {
+                        toggle_current(state, ctx);
                         move_cursor(state, ctx.ui_cfg.layout, 1, CursorDir::Up);
                     }
                 }
                 BindAction::SelectAll => {
                     if ctx.ui_cfg.multi {
-                        select_all_matches(state, self.ranker.as_ref(), ctx);
+                        select_all_matches(state, ctx);
                     }
                 }
                 BindAction::DeselectAll => {
@@ -319,7 +408,7 @@ impl InteractiveController {
                 }
                 BindAction::ToggleAll => {
                     if ctx.ui_cfg.multi {
-                        toggle_all_matches(state, self.ranker.as_ref(), ctx);
+                        toggle_all_matches(state, ctx);
                     }
                 }
                 BindAction::ClearSelection => clear_selection(state),
@@ -377,7 +466,7 @@ impl InteractiveController {
         let Some(ref exec) = self.action_executor else {
             return Ok(());
         };
-        let expanded = expand_for_state(tpl, state, ctx, self.ranker.as_ref());
+        let expanded = expand_for_state(tpl, state, ctx);
         backend.suspend_for_command()?;
         let _ = exec.execute_foreground(&expanded.command);
         backend.resume_after_command()?;
@@ -391,7 +480,7 @@ impl InteractiveController {
         let Some(ref exec) = self.action_executor else {
             return;
         };
-        let expanded = expand_for_state(tpl, state, ctx, self.ranker.as_ref());
+        let expanded = expand_for_state(tpl, state, ctx);
         let _ = exec.execute_silent(&expanded.command);
         state.dirty = true;
     }
@@ -406,17 +495,23 @@ impl InteractiveController {
         let Some(exec) = self.action_executor.as_ref().map(Arc::clone) else {
             return Ok(None);
         };
-        let expanded = expand_for_state(tpl, state, ctx, self.ranker.as_ref());
+        let expanded = expand_for_state(tpl, state, ctx);
         state.cancel.store(true, Ordering::Relaxed);
+        state.engine.cancel_now();
         if let Some(ref mut runner) = self.preview_runner {
+            runner.set_on_update(None);
             runner.cancel();
         }
         exec.cancel_reloads();
-        // Unlink active preview/reload temp files before execvp replaces the process image.
         state.active_preview_cmd = None;
         state.active_reload_cmd = None;
+        #[cfg(unix)]
+        {
+            let _ = backend.attach_waker(None);
+        }
         let _ = backend.leave_raw_mode();
         state.raw_mode_left = true;
+        state.engine.shutdown_and_join();
         exec.exec_become(&expanded.command)?;
         Ok(Some(InteractiveOutcome::Aborted))
     }
@@ -425,7 +520,7 @@ impl InteractiveController {
         let Some(ref exec) = self.action_executor else {
             return;
         };
-        let expanded = expand_for_state(tpl, state, ctx, self.ranker.as_ref());
+        let expanded = expand_for_state(tpl, state, ctx);
         let new_cancel = Arc::new(AtomicBool::new(false));
         if let Ok(new_rx) = exec.spawn_reload(
             &expanded.command,
@@ -445,7 +540,8 @@ enum CursorDir {
 }
 
 fn move_cursor(state: &mut SessionState, layout: LayoutMode, step: usize, dir: CursorDir) {
-    if state.matches.is_empty() {
+    let total = state.active_matches.len();
+    if total == 0 {
         return;
     }
     let toward_zero = matches!(
@@ -455,68 +551,84 @@ fn move_cursor(state: &mut SessionState, layout: LayoutMode, step: usize, dir: C
     state.cursor_pos = if toward_zero {
         state.cursor_pos.saturating_sub(step)
     } else {
-        state
-            .cursor_pos
-            .saturating_add(step)
-            .min(state.matches.len() - 1)
+        state.cursor_pos.saturating_add(step).min(total - 1)
     };
     state.dirty = true;
 }
 
-fn toggle_current(state: &mut SessionState, ranker: &dyn ResultRanker, ctx: &SessionCtx<'_>) {
-    ensure_ranked_at(state, state.cursor_pos, ranker, ctx);
-    if let Some(m) = state.matches.get(state.cursor_pos) {
-        let idx = m.item_index;
-        if state.selected_set.remove(&idx) {
-            state.selected_order.retain(|&x| x != idx);
+fn toggle_current(state: &mut SessionState, ctx: &SessionCtx<'_>) {
+    ensure_ranked_at(state, state.cursor_pos);
+    if let Some(seq) = state
+        .active_matches
+        .seq_at(state.cursor_pos, ctx.search_cfg.tac)
+    {
+        if state.selected_set.remove(&seq) {
+            state.selected_order.retain(|&x| x != seq);
         } else {
-            state.selected_set.insert(idx);
-            state.selected_order.push(idx);
+            state.selected_set.insert(seq);
+            state.selected_order.push(seq);
         }
         state.dirty = true;
     }
 }
 
-fn select_all_matches(state: &mut SessionState, ranker: &dyn ResultRanker, ctx: &SessionCtx<'_>) {
-    if !state.matches.is_empty() {
-        ensure_ranked_at(state, state.matches.len() - 1, ranker, ctx);
+fn select_all_matches(state: &mut SessionState, ctx: &SessionCtx<'_>) {
+    let total = state.active_matches.len();
+    if total > 0 {
+        ensure_ranked_at(state, total - 1);
     }
-    for m in &state.matches {
-        if state.selected_set.insert(m.item_index) {
-            state.selected_order.push(m.item_index);
+    let tac = ctx.search_cfg.tac;
+    for rank in 0..total {
+        if let Some(seq) = state.active_matches.seq_at(rank, tac) {
+            if state.selected_set.insert(seq) {
+                state.selected_order.push(seq);
+            }
         }
     }
     state.dirty = true;
 }
 
+/// Direct O(|selected| log 4096) deselect without sorting or full-corpus match materialization.
 fn deselect_all_matches(state: &mut SessionState) {
-    let mut removed = false;
-    for m in &state.matches {
-        if state.selected_set.remove(&m.item_index) {
-            removed = true;
+    let matching = match &mut state.engine {
+        SessionEngine::Sync { search, .. } => {
+            search.filter_matching_seqs(&state.snapshot, &state.current_plan, &state.selected_set)
         }
-    }
-    if removed {
+        #[cfg(unix)]
+        SessionEngine::Async(eng) => {
+            eng.filter_matching_seqs(&state.current_plan, &state.selected_set)
+        }
+        #[cfg(unix)]
+        SessionEngine::Transitioning => Vec::new(),
+    };
+    if !matching.is_empty() {
+        for seq in matching {
+            state.selected_set.remove(&seq);
+        }
         state
             .selected_order
-            .retain(|idx| state.selected_set.contains(idx));
+            .retain(|seq| state.selected_set.contains(seq));
     }
     state.dirty = true;
 }
 
-fn toggle_all_matches(state: &mut SessionState, ranker: &dyn ResultRanker, ctx: &SessionCtx<'_>) {
-    if !state.matches.is_empty() {
-        ensure_ranked_at(state, state.matches.len() - 1, ranker, ctx);
+fn toggle_all_matches(state: &mut SessionState, ctx: &SessionCtx<'_>) {
+    let total = state.active_matches.len();
+    if total > 0 {
+        ensure_ranked_at(state, total - 1);
     }
-    for m in &state.matches {
-        if !state.selected_set.remove(&m.item_index) {
-            state.selected_set.insert(m.item_index);
-            state.selected_order.push(m.item_index);
+    let tac = ctx.search_cfg.tac;
+    for rank in 0..total {
+        if let Some(seq) = state.active_matches.seq_at(rank, tac) {
+            if !state.selected_set.remove(&seq) {
+                state.selected_set.insert(seq);
+                state.selected_order.push(seq);
+            }
         }
     }
     state
         .selected_order
-        .retain(|idx| state.selected_set.contains(idx));
+        .retain(|seq| state.selected_set.contains(seq));
     state.dirty = true;
 }
 

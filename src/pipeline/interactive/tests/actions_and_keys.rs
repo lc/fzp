@@ -1,4 +1,3 @@
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use crate::domain::{
@@ -6,17 +5,16 @@ use crate::domain::{
     PreviewWindowSpec, SearchConfig,
 };
 use crate::ingest::CorpusArena;
-use crate::matcher::{FzfQueryCompiler, FzfV2Evaluator};
-use crate::ports::{ActionExecutor, KeyCode, PreviewSnapshot, QueryCompiler, TermEvent, TermSize};
-use crate::ranker::BucketRanker;
+use crate::ports::{ActionExecutor, KeyCode, PreviewSnapshot, TermEvent, TermSize};
 
+use super::super::cache::CACHED_TOPK_MAX_ITEMS;
 use super::super::query::{
-    clamp_viewport, ensure_viewport_ranked, handle_query_edit_key, index_static_corpus,
-    recompute_matches,
+    clamp_viewport, ensure_viewport_ranked, handle_query_edit_key, recompute_matches,
 };
-use super::super::state::{InitialInput, SessionCtx, SessionState};
 use super::super::InteractiveOutcome;
-use super::{make_controller, RecordingExecutor, RecordingPreviewRunner, ScriptedBackend};
+use super::{
+    make_controller, make_static_state, RecordingExecutor, RecordingPreviewRunner, ScriptedBackend,
+};
 
 #[test]
 fn multi_selection_preserved_when_matches_empty_on_enter_accept_and_accept_non_empty() {
@@ -251,38 +249,25 @@ fn focus_event_ranks_cursor_and_reactive_hook_recomputes_geometry() {
     let first_frame = String::from_utf8_lossy(&tty_pv.frames[0]);
     assert!(!first_frame.contains("PV_HIDDEN_BY_RESULT"));
 
-    // Verify ensure_viewport_ranked marks state.dirty when ranking advances into the viewport.
-    let corpus = CorpusArena::from_bytes(b"a\nb\nc\nd\ne\nf\n".to_vec());
+    // Verify ensure_viewport_ranked marks state.dirty when ranking advances beyond the initial top-K.
+    let big_data: Vec<u8> = (0..600)
+        .map(|i| format!("item_{i:04}_match\n"))
+        .collect::<String>()
+        .into_bytes();
     let default_ui = InteractiveConfig::default();
-    let ctx = SessionCtx::new(&search_cfg, &default_ui);
-    let (all_spans, header_lines) = index_static_corpus(&corpus, &search_cfg);
-    let input = InitialInput {
-        arena: corpus,
-        all_spans,
-        header_lines,
-        rx: None,
-        stream_done: true,
-        cancel: Arc::new(AtomicBool::new(false)),
-    };
-    let mut state = SessionState::new(
-        input,
-        FzfQueryCompiler.compile("", &search_cfg),
+    let mut state = make_static_state(
+        big_data,
+        "match",
         TermSize { cols: 80, rows: 6 },
-        &InteractiveConfig::default(),
+        &search_cfg,
+        &default_ui,
     );
-    let mut hits = 0usize;
-    recompute_matches(
-        &mut state,
-        &FzfQueryCompiler,
-        &FzfV2Evaluator,
-        &ctx,
-        &mut hits,
-    );
+    recompute_matches(&mut state, CACHED_TOPK_MAX_ITEMS);
     state.dirty = false;
-    state.ranked_prefix = 0;
-    ensure_viewport_ranked(&mut state, 4, &BucketRanker, &ctx);
+    state.scroll_offset = 520;
+    ensure_viewport_ranked(&mut state, 4);
     assert!(state.dirty);
-    assert!(state.ranked_prefix >= 4);
+    assert!(state.active_matches.covers_rank(524));
 }
 
 #[test]
@@ -393,17 +378,11 @@ fn key_editing_ctrl_d_alt_backspace_unicode_cancel_ctrl_q_and_viewport_clamp() {
     // AltBackspace and CtrlW delete previous word including Unicode whitespace and multibyte chars.
     let search_cfg = SearchConfig::default();
     let ui_cfg = InteractiveConfig::default();
-    let mut state = SessionState::new(
-        InitialInput {
-            arena: CorpusArena::empty(),
-            all_spans: Vec::new(),
-            header_lines: Vec::new(),
-            rx: None,
-            stream_done: true,
-            cancel: Arc::new(AtomicBool::new(false)),
-        },
-        FzfQueryCompiler.compile("", &search_cfg),
+    let mut state = make_static_state(
+        Vec::new(),
+        "",
         TermSize { cols: 80, rows: 24 },
+        &search_cfg,
         &ui_cfg,
     );
     state.query = "caf\u{00e9}\u{3000}bar\u{3000}".to_string();
@@ -416,35 +395,18 @@ fn key_editing_ctrl_d_alt_backspace_unicode_cancel_ctrl_q_and_viewport_clamp() {
     assert_eq!(state.cursor_byte, 0);
 
     // clamp_viewport removes trailing blank rows when terminal grows.
-    let big_corpus = CorpusArena::from_bytes(
-        (0..10)
-            .map(|i| format!("line{i}\n"))
-            .collect::<String>()
-            .into_bytes(),
-    );
-    let (all_spans, header_lines) = index_static_corpus(&big_corpus, &search_cfg);
-    let mut vstate = SessionState::new(
-        InitialInput {
-            arena: big_corpus,
-            all_spans,
-            header_lines,
-            rx: None,
-            stream_done: true,
-            cancel: Arc::new(AtomicBool::new(false)),
-        },
-        FzfQueryCompiler.compile("", &search_cfg),
+    let big_bytes = (0..10)
+        .map(|i| format!("line{i}\n"))
+        .collect::<String>()
+        .into_bytes();
+    let mut vstate = make_static_state(
+        big_bytes,
+        "",
         TermSize { cols: 80, rows: 10 },
+        &search_cfg,
         &ui_cfg,
     );
-    let ctx = SessionCtx::new(&search_cfg, &ui_cfg);
-    let mut hits = 0usize;
-    recompute_matches(
-        &mut vstate,
-        &FzfQueryCompiler,
-        &FzfV2Evaluator,
-        &ctx,
-        &mut hits,
-    );
+    recompute_matches(&mut vstate, CACHED_TOPK_MAX_ITEMS);
     vstate.cursor_pos = 8;
     vstate.scroll_offset = 6;
     clamp_viewport(&mut vstate, 8);

@@ -38,4 +38,17 @@ pub trait TerminalBackend {
     fn resume_after_command(&mut self) -> io::Result<()> {
         self.enter_raw_mode()
     }
+
+    /// Non-blocking drain of an already-buffered terminal event without sleeping or splitting
+    /// an incomplete escape/UTF-8 sequence. Used by async keystroke coalescing.
+    fn try_poll_buffered_event(&mut self) -> io::Result<Option<TermEvent>> {
+        Ok(None)
+    }
+
+    /// Attaches (or detaches when `None`) a cross-thread `WakePipe` for OS-multiplexed wakeups.
+    /// Returns `true` iff this backend supports async wakeups (enabling `SessionEngine::Async`).
+    #[cfg(unix)]
+    fn attach_waker(&mut self, _waker: Option<crate::sys_poll::WakePipe>) -> bool {
+        false
+    }
 }

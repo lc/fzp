@@ -62,11 +62,13 @@ impl InteractiveController {
             return;
         }
 
-        if !state.preview_hidden {
-            if state.cursor_pos < state.matches.len() {
-                ensure_ranked_at(state, state.cursor_pos, self.ranker.as_ref(), ctx);
+        if !state.preview_hidden && state.is_settled() {
+            if state.cursor_pos < state.active_matches.len() {
+                ensure_ranked_at(state, state.cursor_pos);
             }
-            let cur_idx = state.matches.get(state.cursor_pos).map(|m| m.item_index);
+            let cur_idx = state
+                .active_matches
+                .seq_at(state.cursor_pos, ctx.search_cfg.tac);
             let deps = ctx.preview_deps;
             let cur_key = PreviewKey::for_state(cur_idx, state, deps);
             if state.last_preview_key.as_ref() != Some(&cur_key) {
@@ -84,8 +86,7 @@ impl InteractiveController {
                     state.active_preview_cmd = None;
                     state.dirty = true;
                 } else {
-                    let expanded =
-                        expand_for_state(&spec.command, state, ctx, self.ranker.as_ref());
+                    let expanded = expand_for_state(&spec.command, state, ctx);
                     state.preview_gen = state.preview_gen.wrapping_add(1);
                     state.preview_scroll = spec.window.scroll_offset;
                     state.preview_user_scrolled = false;

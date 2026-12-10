@@ -4,6 +4,7 @@
 pub mod ansi;
 pub mod ansi_fields;
 pub mod fields;
+mod fields_eval;
 pub mod placeholder;
 
 #[cfg(test)]
@@ -59,4 +60,36 @@ pub fn pathname_base_start_runes(bytes: &[u8], is_ascii: bool) -> u32 {
         count_lossy_runes(&bytes[..=slash_pos])
     };
     runes.min(u32::MAX as usize) as u32
+}
+
+/// Counts leading trimmed whitespace runes consistently with `str::trim()` and
+/// `is_fzf_ascii_whitespace` (including `0x0B` vertical tab and Unicode whitespace).
+#[inline]
+pub fn leading_ws_runes(line: &[u8], is_ascii: bool) -> u32 {
+    if line.is_empty() {
+        return 0;
+    }
+    if is_ascii {
+        if line[0] > b' ' {
+            return 0;
+        }
+        let mut lead = 0usize;
+        while lead < line.len() && is_fzf_ascii_whitespace(line[lead]) {
+            lead += 1;
+        }
+        return lead.min(u32::MAX as usize) as u32;
+    }
+    if line[0] < 0x80 && !is_fzf_ascii_whitespace(line[0]) {
+        return 0;
+    }
+    let prefix = match std::str::from_utf8(line) {
+        Ok(s) => s,
+        Err(err) => {
+            // Invalid UTF-8 decodes to U+FFFD (non-whitespace), so leading whitespace ends at `valid_up_to`.
+            let valid = err.valid_up_to();
+            std::str::from_utf8(&line[..valid]).unwrap_or("")
+        }
+    };
+    let count = prefix.chars().take_while(|c| c.is_whitespace()).count();
+    count.min(u32::MAX as usize) as u32
 }

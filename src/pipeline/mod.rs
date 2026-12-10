@@ -2,6 +2,7 @@ mod emit;
 pub mod filter;
 pub mod interactive;
 mod pipe_stream;
+pub(crate) mod pool;
 mod render;
 mod scan;
 

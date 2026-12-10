@@ -1,31 +1,34 @@
 //! Interactive session state, configuration context, adaptive inline height calculation,
 //! and one-shot `-1`/`-0` auto-exit checks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io;
 use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc};
 
 use crate::domain::{
-    BindEvent, InteractiveConfig, ItemSpan, PreviewPosition, QueryPlan, ScoredItem, SearchConfig,
-    TiebreakCriterion, WalkedBatch,
+    BindEvent, InteractiveConfig, PreviewPosition, QueryPlan, SearchConfig, TiebreakCriterion,
+    WalkedBatch,
 };
-use crate::ingest::CorpusArena;
-use crate::ports::{CorpusStore, MatcherScratch, ScreenMode, TermSize, TerminalBackend};
+use crate::ingest::CorpusSnapshot;
+use crate::ports::{MatcherScratch, ScreenMode, TermEvent, TermSize, TerminalBackend};
+#[cfg(unix)]
+use crate::sys_poll::WakeHandle;
 use crate::text::placeholder::ExpandedCommand;
 
-use super::super::render::{compute_list_rows_at, compute_preview_rows_at};
+use super::super::render::{compute_list_rows_at, compute_preview_rows_at, VisibleMatch};
 use super::actions::find_binding;
+use super::cache::ActiveMatches;
+use super::engine::{SearchVersion, SessionEngine};
 use super::preview_sync::{preview_template_deps, PreviewDeps, PreviewKey};
 use super::query::format_accepted_item;
+use super::search::SearchCore;
 use super::InteractiveOutcome;
 
 pub(super) struct SessionCtx<'a> {
     pub(super) search_cfg: &'a SearchConfig,
     pub(super) ui_cfg: &'a InteractiveConfig,
     pub(super) tiebreaks: Vec<TiebreakCriterion>,
-    pub(super) needs_pathname: bool,
-    pub(super) trim_begin: bool,
     pub(super) threads: usize,
     pub(super) preview_deps: PreviewDeps,
 }
@@ -33,9 +36,6 @@ pub(super) struct SessionCtx<'a> {
 impl<'a> SessionCtx<'a> {
     pub(super) fn new(search_cfg: &'a SearchConfig, ui_cfg: &'a InteractiveConfig) -> Self {
         let tiebreaks = search_cfg.effective_tiebreaks(ui_cfg.explicit_tiebreak);
-        let needs_pathname = tiebreaks.contains(&TiebreakCriterion::Pathname);
-        let trim_begin = tiebreaks.contains(&TiebreakCriterion::Begin)
-            || tiebreaks.contains(&TiebreakCriterion::End);
         let threads = search_cfg.resolve_matcher_threads();
         let preview_deps = ui_cfg
             .preview
@@ -46,8 +46,6 @@ impl<'a> SessionCtx<'a> {
             search_cfg,
             ui_cfg,
             tiebreaks,
-            needs_pathname,
-            trim_begin,
             threads,
             preview_deps,
         }
@@ -55,22 +53,18 @@ impl<'a> SessionCtx<'a> {
 }
 
 pub(super) struct InitialInput {
-    pub(super) arena: CorpusArena,
-    pub(super) all_spans: Vec<ItemSpan>,
+    pub(super) snapshot: CorpusSnapshot,
     pub(super) header_lines: Vec<Vec<u8>>,
     pub(super) rx: Option<mpsc::Receiver<WalkedBatch>>,
-    pub(super) stream_done: bool,
     pub(super) cancel: Arc<AtomicBool>,
 }
 
 impl InitialInput {
     pub(super) fn streaming(rx: mpsc::Receiver<WalkedBatch>, cancel: Arc<AtomicBool>) -> Self {
         Self {
-            arena: CorpusArena::empty(),
-            all_spans: Vec::new(),
+            snapshot: CorpusSnapshot::empty(0, false),
             header_lines: Vec::new(),
             rx: Some(rx),
-            stream_done: false,
             cancel,
         }
     }
@@ -87,6 +81,7 @@ pub(super) struct FrameGeometry {
 pub(super) struct FrameScratch {
     pub(super) frame_buf: Vec<u8>,
     pub(super) trace_scratch: MatcherScratch,
+    pub(super) visible_rows: Vec<VisibleMatch>,
 }
 
 impl FrameScratch {
@@ -94,31 +89,31 @@ impl FrameScratch {
         Self {
             frame_buf: Vec::with_capacity(16 * 1024),
             trace_scratch: MatcherScratch::with_capacity(256),
+            visible_rows: Vec::with_capacity(64),
         }
     }
 }
 
 pub(super) struct SessionState {
-    pub(super) arena: CorpusArena,
-    pub(super) all_spans: Vec<ItemSpan>,
+    pub(super) corpus_epoch: u64,
+    pub(super) desired_version: SearchVersion,
+    pub(super) applied_version: SearchVersion,
+    pub(super) snapshot: Arc<CorpusSnapshot>,
     pub(super) header_lines: Vec<Vec<u8>>,
-    pub(super) next_seq: u32,
-    pub(super) rx: Option<mpsc::Receiver<WalkedBatch>>,
-    pub(super) stream_done: bool,
     pub(super) cancel: Arc<AtomicBool>,
+    pub(super) engine: SessionEngine,
+    pub(super) lookahead: VecDeque<TermEvent>,
     pub(super) prompt: String,
     pub(super) query: String,
     pub(super) cursor_byte: usize,
     pub(super) current_plan: QueryPlan,
-    pub(super) matches: Vec<ScoredItem>,
-    pub(super) ranked_prefix: usize,
+    pub(super) active_matches: ActiveMatches,
     pub(super) cursor_pos: usize,
     pub(super) scroll_offset: usize,
+    /// Canonical 0-based `seq: u32` of selected items (independent of `--tac`).
     pub(super) selected_set: BTreeSet<u32>,
+    /// Canonical 0-based `seq: u32` in user selection order.
     pub(super) selected_order: Vec<u32>,
-    pub(super) indexed_up_to: usize,
-    pub(super) prev_plan: Option<QueryPlan>,
-    pub(super) prev_match_spans: Vec<ItemSpan>,
     pub(super) preview_hidden: bool,
     pub(super) preview_gen: u64,
     pub(super) last_preview_key: Option<PreviewKey>,
@@ -130,9 +125,11 @@ pub(super) struct SessionState {
     pub(super) active_reload_cmd: Option<ExpandedCommand>,
     pub(super) term_size: TermSize,
     pub(super) last_adaptive_rows: u16,
+    /// Canonical 0-based `seq: u32` of the last focused item.
     pub(super) last_focus_index: Option<u32>,
     pub(super) dirty: bool,
     pub(super) need_result_events: bool,
+    pub(super) load_event_fired: bool,
     pub(super) auto_exit_armed: bool,
     pub(super) raw_mode_left: bool,
 }
@@ -140,6 +137,7 @@ pub(super) struct SessionState {
 impl SessionState {
     pub(super) fn new(
         input: InitialInput,
+        search: SearchCore,
         initial_plan: QueryPlan,
         term_size: TermSize,
         ui_cfg: &InteractiveConfig,
@@ -157,28 +155,30 @@ impl SessionState {
             .unwrap_or(0);
         let auto_exit_armed =
             (ui_cfg.select_1 || ui_cfg.exit_0) && find_binding(ui_cfg, &BindEvent::Start).is_none();
+        let epoch = input.snapshot.corpus_epoch;
+        let initial_ver = SearchVersion {
+            corpus_epoch: epoch,
+            request_gen: 1,
+        };
 
         Self {
-            next_seq: input.all_spans.len() as u32,
-            arena: input.arena,
-            all_spans: input.all_spans,
+            corpus_epoch: epoch,
+            desired_version: initial_ver,
+            applied_version: initial_ver,
+            snapshot: Arc::new(input.snapshot),
             header_lines: input.header_lines,
-            rx: input.rx,
-            stream_done: input.stream_done,
             cancel: input.cancel,
+            engine: SessionEngine::new_sync(search, input.rx),
+            lookahead: VecDeque::new(),
             prompt: ui_cfg.prompt.clone(),
             cursor_byte: initial_query.len(),
             query: initial_query,
             current_plan: initial_plan,
-            matches: Vec::new(),
-            ranked_prefix: 0,
+            active_matches: ActiveMatches::empty(),
             cursor_pos: 0,
             scroll_offset: 0,
             selected_set: BTreeSet::new(),
             selected_order: Vec::new(),
-            indexed_up_to: 0,
-            prev_plan: None,
-            prev_match_spans: Vec::new(),
             preview_hidden,
             preview_gen: 0,
             last_preview_key: None,
@@ -193,14 +193,45 @@ impl SessionState {
             last_focus_index: None,
             dirty: true,
             need_result_events: true,
+            load_event_fired: false,
             auto_exit_armed,
             raw_mode_left: false,
         }
     }
 
     #[inline]
+    pub(super) fn stream_done(&self) -> bool {
+        self.snapshot.stream_done
+    }
+
+    #[inline]
+    pub(super) fn is_settled(&self) -> bool {
+        self.applied_version == self.desired_version
+    }
+
+    #[inline]
+    pub(super) fn is_async(&self) -> bool {
+        self.engine.is_async()
+    }
+
+    #[inline]
     pub(super) fn has_accepted_items(&self, ui_cfg: &InteractiveConfig) -> bool {
-        !self.matches.is_empty() || (ui_cfg.multi && !self.selected_order.is_empty())
+        !self.active_matches.is_empty() || (ui_cfg.multi && !self.selected_order.is_empty())
+    }
+
+    /// Promotes a `Sync` session engine to `Async` (spawning `MatcherCoordinator` and
+    /// `Ingestor` over the shared `WakeHandle`) while preserving any pre-drained corpus.
+    #[cfg(unix)]
+    pub(super) fn promote_to_async(&mut self, wake: WakeHandle, max_headers: usize) {
+        self.engine.promote_to_async(
+            Arc::clone(&self.snapshot),
+            self.header_lines.clone(),
+            Arc::clone(&self.cancel),
+            self.desired_version,
+            self.current_plan.clone(),
+            max_headers,
+            wake,
+        );
     }
 
     pub(super) fn reset_for_reload(
@@ -209,28 +240,46 @@ impl SessionState {
         new_rx: mpsc::Receiver<WalkedBatch>,
         expanded: ExpandedCommand,
     ) {
-        self.cancel = new_cancel;
-        self.rx = Some(new_rx);
-        self.arena = CorpusArena::empty();
-        self.all_spans.clear();
+        self.corpus_epoch = self.corpus_epoch.wrapping_add(1);
+        let new_ver = SearchVersion {
+            corpus_epoch: self.corpus_epoch,
+            request_gen: 1,
+        };
+        self.desired_version = new_ver;
+        self.applied_version = new_ver;
+        self.cancel = Arc::clone(&new_cancel);
+        self.snapshot = Arc::new(CorpusSnapshot::empty(self.corpus_epoch, false));
         self.header_lines.clear();
-        self.next_seq = 0;
-        self.matches.clear();
-        self.ranked_prefix = 0;
+        self.active_matches = ActiveMatches::empty();
         self.cursor_pos = 0;
         self.scroll_offset = 0;
         self.selected_set.clear();
         self.selected_order.clear();
-        self.indexed_up_to = 0;
-        self.prev_plan = None;
-        self.prev_match_spans.clear();
-        self.stream_done = false;
         self.last_preview_key = None;
         self.preview_user_scrolled = false;
         self.last_focus_index = None;
         self.active_reload_cmd = Some(expanded);
         self.dirty = true;
         self.need_result_events = false;
+        self.load_event_fired = false;
+
+        match &mut self.engine {
+            SessionEngine::Sync {
+                search,
+                search_cancel,
+                rx,
+            } => {
+                let _ = search_cancel.cancel();
+                search.clear_cache();
+                *rx = Some(new_rx);
+            }
+            #[cfg(unix)]
+            SessionEngine::Async(eng) => {
+                eng.reload(new_ver, new_rx, new_cancel, self.current_plan.clone());
+            }
+            #[cfg(unix)]
+            SessionEngine::Transitioning => {}
+        }
     }
 }
 
@@ -260,17 +309,16 @@ pub(super) fn try_auto_exit(
     state: &SessionState,
     ctx: &SessionCtx<'_>,
 ) -> Option<InteractiveOutcome> {
-    if !state.auto_exit_armed || !state.stream_done {
+    if !state.auto_exit_armed || !state.stream_done() {
         return None;
     }
-    if ctx.ui_cfg.exit_0 && state.matches.is_empty() {
+    if ctx.ui_cfg.exit_0 && state.active_matches.is_empty() {
         return Some(InteractiveOutcome::NoMatch);
     }
-    if ctx.ui_cfg.select_1 && state.matches.len() == 1 {
-        let bytes = format_accepted_item(
-            state.arena.get_bytes(state.matches[0].span()),
-            ctx.search_cfg.ansi,
-        );
+    if ctx.ui_cfg.select_1 && state.active_matches.len() == 1 {
+        let seq = state.active_matches.seq_at(0, ctx.search_cfg.tac)?;
+        let raw = state.snapshot.get_by_seq(seq)?;
+        let bytes = format_accepted_item(raw, ctx.search_cfg.ansi);
         return Some(InteractiveOutcome::Selected(vec![bytes]));
     }
     None
@@ -293,11 +341,10 @@ pub(super) fn update_adaptive_height(
 
     let border_rows = (ui_cfg.border.has_top() as usize) + (ui_cfg.border.has_bottom() as usize);
     let total_headers = ui_cfg.header.len() + state.header_lines.len();
-    let list_needed = 2 + total_headers + state.matches.len();
+    let list_needed = 2 + total_headers + state.active_matches.len();
     let inner_needed = match ui_cfg.preview.as_ref() {
         Some(spec) if !state.preview_hidden => match spec.window.position {
             PreviewPosition::Up | PreviewPosition::Down => match spec.window.size_fixed {
-                // `size_fixed` specifies the total preview box height (including any inset border).
                 Some(n) => list_needed.saturating_add(n as usize),
                 None => {
                     let pct = spec.window.size_percent;

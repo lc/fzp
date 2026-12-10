@@ -1,147 +1,183 @@
-//! Query editing, incremental refinement, lazy viewport ranking, corpus indexing,
-//! stream ingestion, and item formatting for interactive sessions.
+//! Query editing, chunk-cached evaluation, causal `SyncNeed` barriers, stream ingestion,
+//! and item formatting for interactive sessions.
 
-use std::sync::mpsc;
+use std::io;
+use std::sync::{mpsc, Arc};
 
-use crate::domain::{
-    ItemSpan, QueryPlan, RefinementRelation, ScoredItem, SearchConfig, WalkedBatch,
-};
-use crate::ingest::CorpusArena;
-use crate::matcher::simd::find_byte;
-use crate::ports::{CorpusStore, KeyCode, PlanEvaluator, QueryCompiler, ResultRanker};
+use crate::domain::WalkedBatch;
+use crate::ingest::{CorpusSnapshot, ItemChunk};
+use crate::ports::KeyCode;
 use crate::text::ansi::strip_ansi_cow;
 use crate::text::placeholder::{expand_template, ExpandedCommand, PlaceholderContext};
 
-use super::super::scan::{score_spans_parallel, score_spans_parallel_transformed, EvalCtx};
+use super::cache::CACHED_TOPK_MAX_ITEMS;
+use super::engine::SessionEngine;
 use super::{SessionCtx, SessionState};
 
-/// Indexes a pre-loaded corpus into matchable `ItemSpan`s and pinned `--header-lines`.
-pub(super) fn index_static_corpus(
-    corpus: &CorpusArena,
-    search_cfg: &SearchConfig,
-) -> (Vec<ItemSpan>, Vec<Vec<u8>>) {
-    let mut header_lines = Vec::with_capacity(search_cfg.header_lines);
-    let mut spans = Vec::new();
-    let delim = search_cfg.delimiter;
-    let mut seq: u32 = 0;
-
-    for slab_id in 0..corpus.slab_count() {
-        let slab = corpus.slab_bytes(slab_id);
-        let mut pos = 0usize;
-        while pos < slab.len() {
-            let rem = &slab[pos..];
-            let end = match find_byte(rem, delim) {
-                Some(rel) => pos + rel,
-                None => slab.len(),
-            };
-            if header_lines.len() < search_cfg.header_lines {
-                header_lines.push(slab[pos..end].to_vec());
-            } else {
-                spans.push(ItemSpan {
-                    slab_id: slab_id as u32,
-                    offset: pos as u32,
-                    len: (end - pos) as u32,
-                    index: encode_item_index(seq, search_cfg.tac),
-                });
-                seq = seq.saturating_add(1);
-            }
-            pos = if end < slab.len() {
-                end + 1
-            } else {
-                slab.len()
-            };
-        }
-    }
-
-    (spans, header_lines)
+/// Synchronization requirement before executing an interactive key or `--bind` action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SyncNeed {
+    /// Does not depend on fresh match results (e.g., Abort, query edits, prompt/preview controls).
+    None,
+    /// Requires fresh matches for `desired_version` covering at least top `k` ranks.
+    FreshTop(usize),
+    /// Requires fresh fully-ranked matches for `desired_version` (e.g., `Bottom`, `SelectAll`, `ToggleAll`).
+    FreshFull,
 }
 
-/// Appends a single streamed batch into `state` (extracting `--header-lines` first).
-/// Returns `true` if any matchable item spans were appended.
-fn push_walked_batch_into_state(
-    state: &mut SessionState,
+/// Outcome of a non-blocking drain pass over the background input channel (`Sync` mode).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct DrainResult {
+    pub(super) got_new: bool,
+    pub(super) more_pending: bool,
+}
+
+/// Drains up to `max_headers - header_lines.len()` leading lines from `batch`,
+/// appending remaining records as immutable sealed chunks into `snapshot`.
+/// Returns `(headers_changed, items_added)`.
+pub(super) fn push_walked_batch_into_snapshot(
+    snapshot: &mut CorpusSnapshot,
+    header_lines: &mut Vec<Vec<u8>>,
     mut batch: WalkedBatch,
-    ctx: &SessionCtx<'_>,
-) -> bool {
-    if extract_header_lines(
-        &mut batch,
-        &mut state.header_lines,
-        ctx.search_cfg.header_lines,
-    ) {
-        state.dirty = true;
-    }
+    max_headers: usize,
+) -> (bool, bool) {
+    let headers_changed = extract_header_lines(&mut batch, header_lines, max_headers);
     if batch.spans.is_empty() {
-        return false;
+        return (headers_changed, false);
     }
-    let mut new_spans = state.arena.push_walked_batch(batch, &mut state.next_seq);
-    if ctx.search_cfg.tac {
-        for sp in &mut new_spans {
-            sp.index = u32::MAX - sp.index;
+    let mut added = false;
+    for chunk in ItemChunk::from_walked_batch(batch) {
+        if snapshot.push_sealed_chunk(Arc::new(chunk)) {
+            added = true;
         }
     }
-    state.all_spans.extend(new_spans);
+    (headers_changed, added)
+}
+
+/// Non-blocking poll applying the latest `SearchResult` from `AsyncSearchEngine` (no-op in `Sync`).
+/// Returns `true` if a new result was applied to `state`.
+#[cfg(unix)]
+pub(super) fn poll_async_results(state: &mut SessionState) -> bool {
+    let res = match &state.engine {
+        SessionEngine::Async(eng) => eng.poll_result(),
+        _ => None,
+    };
+    let Some(res) = res else {
+        return false;
+    };
+    apply_async_result(state, res);
     true
 }
 
-/// Incrementally scores newly appended spans `&state.all_spans[state.indexed_up_to..]`
-/// against `state.current_plan`.
-fn score_unindexed_tail(
-    state: &mut SessionState,
-    ctx: &SessionCtx<'_>,
-    evaluator: &dyn PlanEvaluator,
-) {
-    let new_slice = &state.all_spans[state.indexed_up_to..];
-    if new_slice.is_empty() {
+#[cfg(not(unix))]
+pub(super) fn poll_async_results(_state: &mut SessionState) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn apply_async_result(state: &mut SessionState, res: super::engine::SearchResult) {
+    if res.version.corpus_epoch != state.corpus_epoch {
         return;
     }
-    if state.current_plan.is_empty() {
-        for &sp in new_slice {
-            state.matches.push(unscored_item(sp));
-        }
-    } else {
-        let new_matches = score_spans_for_interactive(
-            &state.arena,
-            new_slice,
-            &state.current_plan,
-            ctx,
-            evaluator,
-        );
-        state.matches.extend(new_matches);
+    state.snapshot = res.snapshot;
+    if state.header_lines.as_slice() != res.header_lines.as_ref() {
+        state.header_lines = res.header_lines.to_vec();
     }
-    state.indexed_up_to = state.all_spans.len();
-    state.ranked_prefix = 0;
+    state.active_matches = res.matches;
+    state.applied_version = res.version;
     state.dirty = true;
     state.need_result_events = true;
 }
 
-/// Drains up to 32 available background batches without blocking the UI loop,
-/// appending new items and incrementally scoring them against `state.current_plan`.
-/// Returns `true` if the stream disconnected during this drain.
-pub(super) fn drain_stream_batches(
-    state: &mut SessionState,
-    ctx: &SessionCtx<'_>,
-    evaluator: &dyn PlanEvaluator,
-) -> bool {
-    if state.stream_done {
-        return false;
-    }
-
-    let Some(receiver) = state.rx.take() else {
-        return false;
+/// Ensures `state` satisfies `need` for `state.desired_version`.
+///
+/// O(1) no-op in steady state (`applied_version == desired_version` and `active_matches`
+/// already covers `need_k`). Never waits for stream EOF on live/infinite streams.
+/// Returns `Err` if the background matcher coordinator panicked so callers never accept or
+/// execute external commands against stale results.
+pub(super) fn satisfy_sync_need(state: &mut SessionState, need: SyncNeed) -> io::Result<()> {
+    let need_k = match need {
+        SyncNeed::None => return Ok(()),
+        SyncNeed::FreshTop(k) => k.max(1),
+        SyncNeed::FreshFull => usize::MAX,
     };
 
+    let _ = poll_async_results(state);
+    #[cfg(unix)]
+    if state.engine.coordinator_panicked() {
+        return Err(io::Error::other("interactive matcher coordinator panicked"));
+    }
+    if state.applied_version == state.desired_version && state.active_matches.covers_rank(need_k) {
+        return Ok(());
+    }
+
+    match &mut state.engine {
+        SessionEngine::Sync { .. } => {
+            recompute_matches(state, need_k);
+        }
+        #[cfg(unix)]
+        SessionEngine::Async(eng) => {
+            let need_resubmit =
+                state.applied_version == state.desired_version || need_k > CACHED_TOPK_MAX_ITEMS;
+            if need_resubmit {
+                state.desired_version.request_gen =
+                    state.desired_version.request_gen.wrapping_add(1);
+                eng.submit_query(state.desired_version, state.current_plan.clone(), need_k);
+            }
+            let target_ver = state.desired_version;
+            let res = eng.wait_for(target_ver, need_k);
+            if eng.coordinator_panicked() {
+                return Err(io::Error::other("interactive matcher coordinator panicked"));
+            }
+            if let Some(res) = res {
+                apply_async_result(state, res);
+            }
+        }
+        #[cfg(unix)]
+        SessionEngine::Transitioning => {}
+    }
+    Ok(())
+}
+
+/// Drains up to 64 available background batches in `Sync` mode without blocking the UI loop.
+pub(super) fn drain_stream_batches(state: &mut SessionState, ctx: &SessionCtx<'_>) -> DrainResult {
+    if state.stream_done() || state.is_async() {
+        return DrainResult::default();
+    }
+
+    let receiver = match &mut state.engine {
+        SessionEngine::Sync { rx, .. } => match rx.take() {
+            Some(r) => r,
+            None => return DrainResult::default(),
+        },
+        #[cfg(unix)]
+        _ => return DrainResult::default(),
+    };
+
+    const MAX_DRAIN_BATCHES: usize = 64;
     let mut stream_just_finished = false;
     let mut got_new = false;
-    for _ in 0..32 {
+    let mut drained = 0usize;
+    while drained < MAX_DRAIN_BATCHES {
         match receiver.try_recv() {
             Ok(batch) => {
-                if push_walked_batch_into_state(state, batch, ctx) {
+                drained += 1;
+                let (hdr, added) = SessionEngine::ingest_sync_batch(
+                    Arc::make_mut(&mut state.snapshot),
+                    &mut state.header_lines,
+                    batch,
+                    ctx.search_cfg.header_lines,
+                );
+                if hdr {
+                    state.dirty = true;
+                }
+                if added {
                     got_new = true;
                 }
             }
             Err(mpsc::TryRecvError::Empty) => break,
             Err(mpsc::TryRecvError::Disconnected) => {
-                state.stream_done = true;
+                Arc::make_mut(&mut state.snapshot).stream_done = true;
                 stream_just_finished = true;
                 state.dirty = true;
                 state.need_result_events = true;
@@ -149,42 +185,63 @@ pub(super) fn drain_stream_batches(
             }
         }
     }
+    let more_pending = !stream_just_finished && drained == MAX_DRAIN_BATCHES;
     if !stream_just_finished {
-        state.rx = Some(receiver);
+        match &mut state.engine {
+            SessionEngine::Sync { rx, .. } => *rx = Some(receiver),
+            #[cfg(unix)]
+            _ => {}
+        }
     }
 
     if got_new {
-        score_unindexed_tail(state, ctx, evaluator);
+        recompute_matches(state, CACHED_TOPK_MAX_ITEMS);
+        state.dirty = true;
+        state.need_result_events = true;
     }
 
-    stream_just_finished
+    DrainResult {
+        got_new,
+        more_pending,
+    }
 }
 
 /// Blocking pre-drain used before opening/entering the interactive TUI when `-1`/`-0`
-/// auto-exit is armed. Stops immediately once enough matches arrive to preclude auto-exit
-/// or when the input stream reaches EOF.
-pub(super) fn pre_drain_for_auto_exit(
-    state: &mut SessionState,
-    ctx: &SessionCtx<'_>,
-    evaluator: &dyn PlanEvaluator,
-) {
-    if !state.auto_exit_armed || state.stream_done {
+/// auto-exit is armed. Always runs synchronously on `SearchCore` before opening `/dev/tty`.
+pub(super) fn pre_drain_for_auto_exit(state: &mut SessionState, ctx: &SessionCtx<'_>) {
+    if !state.auto_exit_armed || state.stream_done() {
         return;
     }
-    let Some(receiver) = state.rx.take() else {
-        return;
+    let receiver = match &mut state.engine {
+        SessionEngine::Sync { rx, .. } => match rx.take() {
+            Some(r) => r,
+            None => return,
+        },
+        #[cfg(unix)]
+        _ => return,
     };
 
     let stop_threshold = if ctx.ui_cfg.select_1 { 2 } else { 1 };
-    while state.matches.len() < stop_threshold {
+    while state.active_matches.len() < stop_threshold {
         match receiver.recv() {
             Ok(batch) => {
-                if push_walked_batch_into_state(state, batch, ctx) {
-                    score_unindexed_tail(state, ctx, evaluator);
+                let (hdr, added) = SessionEngine::ingest_sync_batch(
+                    Arc::make_mut(&mut state.snapshot),
+                    &mut state.header_lines,
+                    batch,
+                    ctx.search_cfg.header_lines,
+                );
+                if hdr {
+                    state.dirty = true;
+                }
+                if added {
+                    recompute_matches(state, CACHED_TOPK_MAX_ITEMS);
+                    state.dirty = true;
+                    state.need_result_events = true;
                 }
             }
             Err(_) => {
-                state.stream_done = true;
+                Arc::make_mut(&mut state.snapshot).stream_done = true;
                 state.dirty = true;
                 state.need_result_events = true;
                 return;
@@ -192,11 +249,13 @@ pub(super) fn pre_drain_for_auto_exit(
         }
     }
 
-    state.rx = Some(receiver);
+    match &mut state.engine {
+        SessionEngine::Sync { rx, .. } => *rx = Some(receiver),
+        #[cfg(unix)]
+        _ => {}
+    }
 }
 
-/// Drains up to `max_headers - header_lines.len()` leading lines from `batch`.
-/// Returns `true` if any header lines were extracted.
 fn extract_header_lines(
     batch: &mut WalkedBatch,
     header_lines: &mut Vec<Vec<u8>>,
@@ -218,24 +277,6 @@ fn extract_header_lines(
 }
 
 #[inline]
-fn encode_item_index(seq: u32, tac: bool) -> u32 {
-    if tac {
-        u32::MAX - seq
-    } else {
-        seq
-    }
-}
-
-#[inline]
-fn span_seq(item_index: u32, tac: bool) -> usize {
-    if tac {
-        (u32::MAX - item_index) as usize
-    } else {
-        item_index as usize
-    }
-}
-
-#[inline]
 pub(super) fn format_accepted_item(raw: &[u8], ansi: bool) -> Vec<u8> {
     if ansi {
         strip_ansi_cow(raw).into_owned()
@@ -244,28 +285,13 @@ pub(super) fn format_accepted_item(raw: &[u8], ansi: bool) -> Vec<u8> {
     }
 }
 
-#[inline]
-fn unscored_item(sp: ItemSpan) -> ScoredItem {
-    ScoredItem {
-        score: 0,
-        match_begin: 0,
-        match_min_end: 0,
-        match_end: 0,
-        item_len: sp.len,
-        sort_len: sp.len,
-        pathname_base_start: 0,
-        item_index: sp.index,
-        slab_id: sp.slab_id,
-        offset: sp.offset,
-    }
-}
-
 pub(super) fn clamp_viewport(state: &mut SessionState, list_rows: usize) {
     let rows = list_rows.max(1);
-    if state.cursor_pos >= state.matches.len() {
-        state.cursor_pos = state.matches.len().saturating_sub(1);
+    let total = state.active_matches.len();
+    if state.cursor_pos >= total {
+        state.cursor_pos = total.saturating_sub(1);
     }
-    let max_scroll = state.matches.len().saturating_sub(rows);
+    let max_scroll = total.saturating_sub(rows);
     if state.scroll_offset > max_scroll {
         state.scroll_offset = max_scroll;
     }
@@ -276,78 +302,90 @@ pub(super) fn clamp_viewport(state: &mut SessionState, list_rows: usize) {
     }
 }
 
-/// Ensures `state.matches[idx]` sits in its final ranked position.
-pub(super) fn ensure_ranked_at(
-    state: &mut SessionState,
-    idx: usize,
-    ranker: &dyn ResultRanker,
-    ctx: &SessionCtx<'_>,
-) {
-    if idx >= state.ranked_prefix && !state.matches.is_empty() {
-        let target_k = (idx + 1).min(state.matches.len());
-        state.ranked_prefix = ranker.rank_top_k(
-            &mut state.matches,
-            target_k,
-            &ctx.tiebreaks,
-            ctx.search_cfg.sort,
-        );
+/// Ensures `state.active_matches` covers rank `idx` (O(1) no-op in steady state).
+pub(super) fn ensure_ranked_at(state: &mut SessionState, idx: usize) {
+    let total = state.active_matches.len();
+    if total == 0 {
+        return;
+    }
+    let target_k = (idx + 1).min(total);
+    if !state.active_matches.covers_rank(target_k) {
+        let _ = satisfy_sync_need(state, SyncNeed::FreshTop(target_k));
     }
 }
 
-/// Lazily ranks enough of the prefix to cover the visible viewport plus one page,
-/// marking `state.dirty` whenever ranking advances into the visible viewport.
-pub(super) fn ensure_viewport_ranked(
-    state: &mut SessionState,
-    list_rows: usize,
-    ranker: &dyn ResultRanker,
-    ctx: &SessionCtx<'_>,
-) {
-    let needed_rank = state
-        .scroll_offset
-        .saturating_add(list_rows)
-        .min(state.matches.len());
-    if needed_rank > state.ranked_prefix && !state.matches.is_empty() {
-        let prev_prefix = state.ranked_prefix;
-        let target_k = needed_rank
-            .saturating_add(list_rows)
-            .min(state.matches.len());
-        state.ranked_prefix = ranker.rank_top_k(
-            &mut state.matches,
-            target_k,
-            &ctx.tiebreaks,
-            ctx.search_cfg.sort,
-        );
-        if state.ranked_prefix > prev_prefix {
-            state.dirty = true;
+/// Ensures `state.active_matches` covers the visible viewport plus one page.
+pub(super) fn ensure_viewport_ranked(state: &mut SessionState, list_rows: usize) {
+    if !state.is_settled() {
+        return;
+    }
+    let total = state.active_matches.len();
+    if total == 0 {
+        return;
+    }
+    let needed = state.scroll_offset.saturating_add(list_rows).min(total);
+    if !state.active_matches.covers_rank(needed) {
+        let target_k = needed.saturating_add(list_rows).min(total);
+        let _ = satisfy_sync_need(state, SyncNeed::FreshTop(target_k));
+        state.dirty = true;
+    }
+}
+
+/// Evaluates `state.current_plan` inline (`Sync`) or submits an async request (`Async`).
+pub(super) fn recompute_matches(state: &mut SessionState, desired_k: usize) {
+    match &mut state.engine {
+        SessionEngine::Sync {
+            search,
+            search_cancel,
+            ..
+        } => {
+            let epoch = search_cancel.current();
+            if let Some(matches) = search.evaluate(
+                &state.snapshot,
+                &state.current_plan,
+                desired_k,
+                search_cancel,
+                epoch,
+            ) {
+                state.active_matches = matches;
+                state.applied_version = state.desired_version;
+            }
         }
+        #[cfg(unix)]
+        SessionEngine::Async(eng) => {
+            eng.submit_query(state.desired_version, state.current_plan.clone(), desired_k);
+        }
+        #[cfg(unix)]
+        SessionEngine::Transitioning => {}
     }
 }
 
 pub(super) fn collect_accepted_items(
     state: &mut SessionState,
     ctx: &SessionCtx<'_>,
-    ranker: &dyn ResultRanker,
 ) -> Vec<Vec<u8>> {
     if ctx.ui_cfg.multi && !state.selected_order.is_empty() {
         let mut out = Vec::with_capacity(state.selected_order.len());
-        for &idx in &state.selected_order {
-            let seq = span_seq(idx, ctx.search_cfg.tac);
-            if let Some(&sp) = state.all_spans.get(seq) {
-                out.push(format_accepted_item(
-                    state.arena.get_bytes(sp),
-                    ctx.search_cfg.ansi,
-                ));
+        for &seq in &state.selected_order {
+            if let Some(raw) = state.snapshot.get_by_seq(seq) {
+                out.push(format_accepted_item(raw, ctx.search_cfg.ansi));
             }
         }
         return out;
     }
-    if state.matches.is_empty() {
+    if state.active_matches.is_empty() {
         return Vec::new();
     }
-    ensure_ranked_at(state, state.cursor_pos, ranker, ctx);
-    let raw = state
-        .arena
-        .get_bytes(state.matches[state.cursor_pos].span());
+    ensure_ranked_at(state, state.cursor_pos);
+    let Some(seq) = state
+        .active_matches
+        .seq_at(state.cursor_pos, ctx.search_cfg.tac)
+    else {
+        return Vec::new();
+    };
+    let Some(raw) = state.snapshot.get_by_seq(seq) else {
+        return Vec::new();
+    };
     vec![format_accepted_item(raw, ctx.search_cfg.ansi)]
 }
 
@@ -355,18 +393,16 @@ pub(super) fn expand_for_state(
     template: &str,
     state: &mut SessionState,
     ctx: &SessionCtx<'_>,
-    ranker: &dyn ResultRanker,
 ) -> ExpandedCommand {
-    ensure_ranked_at(state, state.cursor_pos, ranker, ctx);
-    let current = state.matches.get(state.cursor_pos).map(|m| {
-        let seq = span_seq(m.item_index, ctx.search_cfg.tac) as u32;
-        (seq, state.arena.get_bytes(m.span()))
-    });
+    ensure_ranked_at(state, state.cursor_pos);
+    let current = state
+        .active_matches
+        .seq_at(state.cursor_pos, ctx.search_cfg.tac)
+        .and_then(|seq| state.snapshot.get_by_seq(seq).map(|raw| (seq, raw)));
     let mut selected_buf: Vec<(u32, &[u8])> = Vec::with_capacity(state.selected_order.len());
-    for &idx in &state.selected_order {
-        let seq = span_seq(idx, ctx.search_cfg.tac);
-        if let Some(&sp) = state.all_spans.get(seq) {
-            selected_buf.push((seq as u32, state.arena.get_bytes(sp)));
+    for &seq in &state.selected_order {
+        if let Some(raw) = state.snapshot.get_by_seq(seq) {
+            selected_buf.push((seq, raw));
         }
     }
     let ph = PlaceholderContext {
@@ -379,109 +415,30 @@ pub(super) fn expand_for_state(
     expand_template(template, &ph)
 }
 
-fn score_spans_for_interactive(
-    arena: &CorpusArena,
-    spans: &[ItemSpan],
-    plan: &QueryPlan,
-    ctx: &SessionCtx<'_>,
-    evaluator: &dyn PlanEvaluator,
-) -> Vec<ScoredItem> {
-    let eval_ctx = EvalCtx {
-        plan,
-        scheme: ctx.search_cfg.scheme,
-        needs_pathname: ctx.needs_pathname,
-        trim_begin: ctx.trim_begin,
-        needs_span: true,
-        evaluator,
-    };
-    if ctx.search_cfg.has_line_transforms() {
-        return score_spans_parallel_transformed(
-            arena,
-            spans,
-            &eval_ctx,
-            ctx.search_cfg,
-            ctx.threads,
-        );
+/// True iff `key` is a pure line-editing / prompt-cursor key given the current `query`.
+/// Notably excludes `CtrlD` when `query.is_empty()` because `CtrlD` on empty query aborts.
+#[cfg(unix)]
+#[inline]
+pub(super) fn is_pure_edit_key(key: KeyCode, query: &str) -> bool {
+    match key {
+        KeyCode::Char(_)
+        | KeyCode::Backspace
+        | KeyCode::CtrlH
+        | KeyCode::Delete
+        | KeyCode::Left
+        | KeyCode::CtrlB
+        | KeyCode::Right
+        | KeyCode::CtrlF
+        | KeyCode::Home
+        | KeyCode::CtrlA
+        | KeyCode::End
+        | KeyCode::CtrlE
+        | KeyCode::CtrlU
+        | KeyCode::CtrlW
+        | KeyCode::AltBackspace => true,
+        KeyCode::CtrlD => !query.is_empty(),
+        _ => false,
     }
-    score_spans_parallel(arena, spans, &eval_ctx, ctx.threads)
-}
-
-/// Recomputes `state.matches` for `state.current_plan`, narrowing against
-/// `state.prev_match_spans` whenever `compiler.refinement_relation` proves
-/// monotonicity, and resets `indexed_up_to` and `ranked_prefix`.
-pub(super) fn recompute_matches(
-    state: &mut SessionState,
-    compiler: &dyn QueryCompiler,
-    evaluator: &dyn PlanEvaluator,
-    ctx: &SessionCtx<'_>,
-    cache_hits: &mut usize,
-) {
-    if state.current_plan.is_empty() {
-        state.matches.clear();
-        state.matches.reserve(state.all_spans.len());
-        if ctx.search_cfg.tac {
-            for &sp in state.all_spans.iter().rev() {
-                state.matches.push(unscored_item(sp));
-            }
-        } else {
-            for &sp in &state.all_spans {
-                state.matches.push(unscored_item(sp));
-            }
-        }
-        state.indexed_up_to = state.all_spans.len();
-        state.ranked_prefix = 0;
-        return;
-    }
-
-    if let Some(prev) = state.prev_plan.as_ref() {
-        let rel = compiler.refinement_relation(prev, &state.current_plan);
-        if rel == RefinementRelation::Equivalent
-            && prev == &state.current_plan
-            && state.indexed_up_to == state.all_spans.len()
-        {
-            *cache_hits += 1;
-            state.ranked_prefix = 0;
-            return;
-        }
-        if matches!(
-            rel,
-            RefinementRelation::StrictRefinement | RefinementRelation::Equivalent
-        ) {
-            // M(next) is a subset of M(prev): rescore previous matches plus any unindexed tail.
-            *cache_hits += 1;
-            let mut next_matches = score_spans_for_interactive(
-                &state.arena,
-                &state.prev_match_spans,
-                &state.current_plan,
-                ctx,
-                evaluator,
-            );
-            if state.indexed_up_to < state.all_spans.len() {
-                let tail = score_spans_for_interactive(
-                    &state.arena,
-                    &state.all_spans[state.indexed_up_to..],
-                    &state.current_plan,
-                    ctx,
-                    evaluator,
-                );
-                next_matches.extend(tail);
-            }
-            state.matches = next_matches;
-            state.indexed_up_to = state.all_spans.len();
-            state.ranked_prefix = 0;
-            return;
-        }
-    }
-
-    state.matches = score_spans_for_interactive(
-        &state.arena,
-        &state.all_spans,
-        &state.current_plan,
-        ctx,
-        evaluator,
-    );
-    state.indexed_up_to = state.all_spans.len();
-    state.ranked_prefix = 0;
 }
 
 /// Applies query line-editing keys, returning `true` if `state.query` changed.

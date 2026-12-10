@@ -756,26 +756,6 @@ impl ResultRanker for BucketRanker {
         rank_chunks_descending(chunks, tiebreaks)
     }
 
-    fn supports_compact_single_slab(&self) -> bool {
-        true
-    }
-
-    fn rank_chunks_scored16(
-        &self,
-        chunks: Vec<Vec<crate::domain::Scored16>>,
-        sort: bool,
-    ) -> Vec<crate::domain::Scored16> {
-        crate::ranker::compact::rank_chunks_scored16(chunks, sort)
-    }
-
-    fn rank_chunks_scored24_path(
-        &self,
-        chunks: Vec<Vec<crate::domain::Scored24>>,
-        sort: bool,
-    ) -> Vec<crate::domain::Scored24> {
-        crate::ranker::compact::rank_chunks_scored24_path(chunks, sort)
-    }
-
     fn rank_top_k(
         &self,
         items: &mut [ScoredItem],

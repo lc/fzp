@@ -439,6 +439,7 @@ fn expand_spec(
 pub struct TemplateDependencies {
     pub uses_query: bool,
     pub uses_selected: bool,
+    pub uses_current: bool,
 }
 
 /// Scans `template` for valid placeholders referencing the query or multi-select items,
@@ -485,6 +486,11 @@ pub fn template_dependencies(template: &str) -> TemplateDependencies {
 fn record_spec_dependencies(spec: &PlaceholderSpec, deps: &mut TemplateDependencies) {
     if spec.multi {
         deps.uses_selected = true;
+    } else if matches!(
+        spec.target,
+        PlaceholderTarget::Item(_) | PlaceholderTarget::Index
+    ) {
+        deps.uses_current = true;
     }
     if matches!(spec.target, PlaceholderTarget::Query(_)) {
         deps.uses_query = true;

@@ -1,6 +1,8 @@
 use std::io::{self, Read, Write};
+use std::sync::Arc;
 
 use crate::domain::ItemSpan;
+use crate::ingest::chunk::{ChunkBytes, CorpusSnapshot, ItemChunk};
 use crate::ingest::mmap::{fd_is_at_start, ReadOnlyMmap};
 use crate::ports::{CorpusStore, ResultSink};
 use crate::walker::WalkedBatch;
@@ -186,6 +188,62 @@ impl CorpusArena {
         let mut out = Vec::with_capacity(batch.spans.len());
         append_batch_spans(slab_id, batch.spans, next_index, &mut out);
         out
+    }
+
+    /// Consumes this arena into an immutable `CorpusSnapshot` (`<= 256 KiB`, `<= 4096` lines per
+    /// chunk) plus extracted `--header-lines` with zero byte copies.
+    pub fn into_snapshot(
+        self,
+        delimiter: u8,
+        header_lines: usize,
+        corpus_epoch: u64,
+    ) -> (CorpusSnapshot, Vec<Vec<u8>>) {
+        let mut header_remaining = header_lines;
+        let mut header_out = Vec::with_capacity(header_lines);
+        let mut sealed: Vec<Arc<ItemChunk>> = Vec::new();
+
+        match self.backing {
+            ArenaBacking::Mmap(mmap) => {
+                let mmap = Arc::new(mmap);
+                let chunks = ItemChunk::from_delimited_backing(
+                    mmap.as_slice(),
+                    delimiter,
+                    &mut header_remaining,
+                    &mut header_out,
+                    |start, len| ChunkBytes::MmapSlice {
+                        mmap: Arc::clone(&mmap),
+                        start,
+                        len,
+                    },
+                );
+                sealed.extend(chunks.into_iter().map(Arc::new));
+            }
+            ArenaBacking::Slabs(slabs) => {
+                for slab in slabs {
+                    if slab.is_empty() {
+                        continue;
+                    }
+                    let shared = Arc::new(slab);
+                    let chunks = ItemChunk::from_delimited_backing(
+                        shared.as_slice(),
+                        delimiter,
+                        &mut header_remaining,
+                        &mut header_out,
+                        |start, len| ChunkBytes::SharedSlice {
+                            buf: Arc::clone(&shared),
+                            start,
+                            len,
+                        },
+                    );
+                    sealed.extend(chunks.into_iter().map(Arc::new));
+                }
+            }
+        }
+
+        (
+            CorpusSnapshot::from_sealed(corpus_epoch, sealed, true),
+            header_out,
+        )
     }
 }
 

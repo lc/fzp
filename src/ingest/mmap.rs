@@ -174,7 +174,9 @@ mod sys {
         }
         // SAFETY: `fstat` returned `0`, so the kernel initialized all fields of `st`.
         let st = unsafe { st.assume_init() };
-        if (st.st_mode as u32 & S_IFMT) != S_IFREG {
+        #[allow(clippy::unnecessary_cast)] // `st_mode` is `u16` on macOS and `u32` on Linux.
+        let mode = st.st_mode as u32;
+        if (mode & S_IFMT) != S_IFREG {
             return None;
         }
         if st.st_size <= 0 {

@@ -10,9 +10,8 @@ use std::collections::BTreeSet;
 use std::io::Write;
 
 use crate::domain::{
-    InteractiveConfig, LayoutMode, PreviewWindowSpec, QueryPlan, ScoredItem, SearchConfig, TermSize,
+    InteractiveConfig, ItemSpan, LayoutMode, PreviewWindowSpec, QueryPlan, SearchConfig, TermSize,
 };
-use crate::ingest::CorpusArena;
 use crate::ports::{CorpusStore, MatcherScratch, PlanEvaluator};
 use crate::text::ansi::{
     next_utf8_unit, rendered_char_width, strip_ansi_into, write_ansi_highlighted_line,
@@ -36,6 +35,37 @@ pub struct PreviewView<'a> {
     pub spec: &'a PreviewWindowSpec,
 }
 
+/// One visible match row supplied to `render_frame`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisibleMatch {
+    /// Selection key checked against `RenderView::selected`.
+    pub item_id: u32,
+    /// Span locating raw item bytes inside `RenderView::corpus`.
+    pub span: ItemSpan,
+}
+
+/// Viewport-only window of visible matches for `render_frame`, decoupling rendering from
+/// full-corpus `ScoredItem` materialization.
+#[derive(Clone, Copy)]
+pub struct MatchWindow<'a> {
+    pub total_matches: usize,
+    pub offset: usize,
+    pub rows: &'a [VisibleMatch],
+}
+
+impl MatchWindow<'_> {
+    #[inline]
+    pub fn total_matches(&self) -> usize {
+        self.total_matches
+    }
+
+    #[inline]
+    pub fn get(&self, rank: usize) -> Option<VisibleMatch> {
+        rank.checked_sub(self.offset)
+            .and_then(|i| self.rows.get(i).copied())
+    }
+}
+
 /// Read-only view of all interactive TUI state needed to render a single frame.
 pub struct RenderView<'a> {
     pub size: TermSize,
@@ -47,9 +77,9 @@ pub struct RenderView<'a> {
     pub query: &'a str,
     pub cursor_byte: usize,
     pub plan: &'a QueryPlan,
-    pub arena: &'a CorpusArena,
+    pub corpus: &'a dyn CorpusStore,
     pub header_lines: &'a [Vec<u8>],
-    pub matches: &'a [ScoredItem],
+    pub matches: MatchWindow<'a>,
     pub total_items: usize,
     pub stream_done: bool,
     pub cursor_pos: usize,
@@ -153,16 +183,17 @@ pub fn render_frame(
     } else {
         " [walking...]"
     };
+    let total_matches = view.matches.total_matches();
     let info_line = if view.ui_cfg.multi && !view.selected.is_empty() {
         format!(
             "  {}/{} ({}){}",
-            view.matches.len(),
+            total_matches,
             view.total_items,
             view.selected.len(),
             spinner
         )
     } else {
-        format!("  {}/{}{}", view.matches.len(), view.total_items, spinner)
+        format!("  {}/{}{}", total_matches, view.total_items, spinner)
     };
 
     let avail = list.h.saturating_sub(2);
@@ -240,7 +271,7 @@ pub fn render_frame(
         };
 
         let is_cur = mi == view.cursor_pos;
-        let is_sel = view.selected.contains(&item.item_index);
+        let is_sel = view.selected.contains(&item.item_id);
         let max_text_cols = write_row_gutter(buf, list.w, is_cur, is_sel, no_color);
         if max_text_cols == 0 {
             if !no_color {
@@ -249,7 +280,7 @@ pub fn render_frame(
             continue;
         }
 
-        let raw = view.arena.get_bytes(item.span());
+        let raw = view.corpus.get_bytes(item.span);
         if !ansi {
             let display = if has_with_nth {
                 apply_with_nth_into(

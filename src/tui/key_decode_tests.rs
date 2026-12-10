@@ -333,3 +333,58 @@ fn invalid_utf8_discards_only_ill_formed_prefix_and_preserves_ascii() {
     );
     assert_eq!(decode_all(b"\x1b\xe2\x82x"), vec![KeyCode::Char('x')]);
 }
+
+#[test]
+fn decode_pending_nonblocking_preserves_split_escapes_and_utf8() {
+    // Split CSI arrow must NOT turn into Esc or drain buffer.
+    let mut esc = b"\x1b".to_vec();
+    assert_eq!(decode_pending_nonblocking(&mut esc), None);
+    assert_eq!(esc, b"\x1b");
+
+    let mut csi = b"\x1b[".to_vec();
+    assert_eq!(decode_pending_nonblocking(&mut csi), None);
+    assert_eq!(csi, b"\x1b[");
+
+    // Once the final byte arrives, decodes as Up.
+    csi.push(b'A');
+    assert_eq!(decode_pending_nonblocking(&mut csi), Some(KeyCode::Up));
+    assert!(csi.is_empty());
+
+    // Split multi-byte UTF-8 stays intact instead of being dropped.
+    let mut utf8 = vec![0xe6, 0xbc];
+    assert_eq!(decode_pending_nonblocking(&mut utf8), None);
+    assert_eq!(utf8, vec![0xe6, 0xbc]);
+    utf8.push(0xa2);
+    assert_eq!(
+        decode_pending_nonblocking(&mut utf8),
+        Some(KeyCode::Char('漢'))
+    );
+    assert!(utf8.is_empty());
+
+    // Ignored focus-in escape followed by split ESC leaves the ESC intact.
+    let mut mix = b"\x1b[I\x1b[".to_vec();
+    assert_eq!(decode_pending_nonblocking(&mut mix), None);
+    assert_eq!(mix, b"\x1b[");
+
+    // Full paste burst decodes completely without blocking.
+    let mut burst = b"libbinpy\r".to_vec();
+    let mut keys = Vec::new();
+    while let Some(k) = decode_pending_nonblocking(&mut burst) {
+        keys.push(k);
+    }
+    assert_eq!(
+        keys,
+        vec![
+            KeyCode::Char('l'),
+            KeyCode::Char('i'),
+            KeyCode::Char('b'),
+            KeyCode::Char('b'),
+            KeyCode::Char('i'),
+            KeyCode::Char('n'),
+            KeyCode::Char('p'),
+            KeyCode::Char('y'),
+            KeyCode::Enter,
+        ]
+    );
+    assert!(burst.is_empty());
+}

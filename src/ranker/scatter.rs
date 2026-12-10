@@ -7,8 +7,6 @@
 //! workers appear in ascending order within each bin and scan in input order, every scatter is
 //! both data-race-free and stable.
 
-use super::meta::group_non_empty_chunks;
-
 /// Below this item count, direct comparison sort beats bucket allocation and scatter overhead.
 pub(super) const DIRECT_SORT_THRESHOLD: usize = 4096;
 
@@ -477,107 +475,6 @@ pub(super) fn scatter_groups_with_hists<T: Copy + Send + Sync, F: Fn(&T) -> usiz
     assert!(hists.iter().all(|h| h.len() == num_bins));
     let offsets = prefix_sums_usize(hists, num_bins, total);
     scatter_groups_with_offsets(groups, offsets, total, key_fn)
-}
-
-#[inline]
-fn split_slices<T>(v: &[T], total: usize, threads: usize) -> Vec<&[T]> {
-    v.chunks(total.div_ceil(threads).max(1)).collect()
-}
-
-/// Unified owned chunk source handling both a single large chunk (sliced across threads) and
-/// multi-chunk worker outputs (grouped up to `threads` and dropped in parallel on workers).
-pub(super) enum SourceChunks<T> {
-    Single(Vec<T>),
-    Multi(Vec<Vec<Vec<T>>>),
-}
-
-impl<T: Copy + Send + Sync> SourceChunks<T> {
-    pub(super) fn from_non_empty_chunks(mut chunks: Vec<Vec<T>>, threads: usize) -> Self {
-        if chunks.len() == 1 {
-            Self::Single(chunks.pop().unwrap())
-        } else {
-            Self::Multi(group_non_empty_chunks(chunks, threads))
-        }
-    }
-
-    pub(super) fn into_flat(self, total: usize) -> Vec<T> {
-        match self {
-            Self::Single(v) => v,
-            Self::Multi(groups) => merge_groups_flat(groups, total),
-        }
-    }
-
-    pub(super) fn fold_partitions<M: Send>(
-        &self,
-        total: usize,
-        threads: usize,
-        init: impl Fn() -> M + Sync,
-        fold_slice: impl Fn(&mut M, &[T]) + Sync,
-        combine: impl Fn(&[M]) -> M,
-    ) -> M {
-        match self {
-            Self::Single(v) => {
-                fold_slices_parallel(&split_slices(v, total, threads), init, fold_slice, combine)
-            }
-            Self::Multi(groups) => fold_groups_parallel(groups, init, fold_slice, combine),
-        }
-    }
-
-    pub(super) fn score_histograms(
-        &self,
-        total: usize,
-        threads: usize,
-        num_scores: usize,
-        max_i64: i64,
-        score_fn: impl Fn(&T) -> i32 + Sync,
-    ) -> Vec<Vec<usize>> {
-        let bin = |it: &T| (max_i64 - score_fn(it) as i64) as usize;
-        match self {
-            Self::Single(v) => {
-                histogram_slices_usize(&split_slices(v, total, threads), num_scores, bin)
-            }
-            Self::Multi(groups) => histogram_groups_usize(groups, num_scores, bin),
-        }
-    }
-
-    pub(super) fn scatter_with_hists(
-        self,
-        total: usize,
-        threads: usize,
-        hists: &[Vec<usize>],
-        key_fn: impl Fn(&T) -> usize + Sync,
-    ) -> Vec<T> {
-        match self {
-            Self::Single(v) => {
-                let slices = split_slices(&v, total, threads);
-                let out = scatter_slices_with_hists_to_vec(&slices, total, hists, key_fn);
-                drop(v);
-                out
-            }
-            Self::Multi(groups) => scatter_groups_with_hists(groups, total, hists, key_fn),
-        }
-    }
-}
-
-/// Parallel 1D/2D radix scatter from a `SourceChunks<T>` into a freshly allocated `Vec<T>`,
-/// slicing single chunks across `threads` or scattering multi-chunk groups with parallel drops.
-/// Requires `total <= u32::MAX as usize` so per-partition `u32` histograms cannot overflow.
-pub(super) fn scatter_source_by_key<T: Copy + Send + Sync, F: Fn(&T) -> usize + Sync>(
-    source: SourceChunks<T>,
-    total: usize,
-    threads: usize,
-    num_bins: usize,
-    key_fn: F,
-) -> (Vec<T>, Vec<usize>) {
-    match source {
-        SourceChunks::Single(v) => {
-            let slices = split_slices(&v, total, threads);
-            let result = scatter_slices_to_vec(&slices, total, num_bins, key_fn);
-            drop(v);
-            result
-        }
-        SourceChunks::Multi(groups) => scatter_groups_by_key(groups, total, num_bins, key_fn),
-    }
 }
 
 fn exclusive_prefix_sums_1d(counts: &[usize], expected_total: usize) -> Vec<usize> {

@@ -4,9 +4,9 @@ use std::sync::{mpsc, Mutex};
 
 use crate::domain::{ScoredItem, SearchConfig, TiebreakCriterion};
 use crate::ingest::{read_delimited_slab, stream_reader_passthrough, CorpusArena};
-use crate::ports::{CorpusStore, PlanEvaluator, QueryCompiler, ResultRanker, ResultSink};
+use crate::ports::{PlanEvaluator, QueryCompiler, ResultRanker, ResultSink};
 
-use super::emit::emit_ranked_slices;
+use super::emit::emit_scored_results;
 use super::filter::FilterStats;
 use super::scan::{
     make_scored_item, needs_match_span, pick_rare_jump_anchor, scan_slab_range, FastScanScratch,
@@ -264,14 +264,7 @@ pub(super) fn filter_reader_streaming<R: Read>(
     let arena = CorpusArena::from_slabs(slabs);
     let ranked = ranker.rank_chunks(chunks, &tiebreaks, config.sort);
     let matched_count = ranked.len();
-    emit_ranked_slices(
-        &ranked,
-        |it| arena.get_bytes(it.span()),
-        |it| it.item_len as usize,
-        config.output_delimiter,
-        threads,
-        sink,
-    )?;
+    emit_scored_results(&arena, &ranked, config, sink)?;
 
     Ok(FilterStats { matched_count })
 }

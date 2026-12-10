@@ -436,7 +436,7 @@ fn decode_one_step(buf: &mut Vec<u8>) -> Option<KeyCode> {
 /// Re-checks `needs_followup` before each step so that after discarding an ignored escape
 /// sequence (such as focus-in `\x1b[I`), any trailing split escape or UTF-8 prefix invokes
 /// `fetch_followup` before finalizing `Esc` or discarding truncated bytes.
-pub(super) fn decode_pending_bytes<F>(buf: &mut Vec<u8>, mut fetch_followup: F) -> Option<KeyCode>
+pub(crate) fn decode_pending_bytes<F>(buf: &mut Vec<u8>, mut fetch_followup: F) -> Option<KeyCode>
 where
     F: FnMut(&mut Vec<u8>),
 {
@@ -449,6 +449,21 @@ where
             if buf.is_empty() {
                 return None;
             }
+        }
+        if let Some(key) = decode_one_step(buf) {
+            return Some(key);
+        }
+    }
+}
+
+/// Non-blocking key decoder used by input coalescing: checks `needs_followup(buf)` BEFORE
+/// decoding so a split escape (`\x1b[A`) or partial UTF-8 sequence is left untouched for the
+/// next full `poll_event` rather than turning into `Esc` or being dropped.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+pub(crate) fn decode_pending_nonblocking(buf: &mut Vec<u8>) -> Option<KeyCode> {
+    loop {
+        if buf.is_empty() || needs_followup(buf) {
+            return None;
         }
         if let Some(key) = decode_one_step(buf) {
             return Some(key);

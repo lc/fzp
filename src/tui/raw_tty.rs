@@ -38,9 +38,14 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use crate::ports::{KeyCode, ScreenMode, TermEvent, TermSize, TerminalBackend};
-    use crate::sys_poll::{poll_tty_readable, read_fd, PollOutcome};
+    use crate::sys_poll::{
+        poll_tty_or_wake_readable, poll_tty_readable, read_fd, PollOutcome, TtyPollOutcome,
+        WakePipe,
+    };
     use crate::tui::inline_geom::{AdaptiveTransition, EnterPlan, InlineGeometry};
-    use crate::tui::key_decode::{decode_pending_bytes, extract_dsr_response, needs_followup};
+    use crate::tui::key_decode::{
+        decode_pending_bytes, decode_pending_nonblocking, extract_dsr_response, needs_followup,
+    };
 
     static RESIZE_PENDING: AtomicBool = AtomicBool::new(false);
 
@@ -200,6 +205,7 @@ mod imp {
         geom: InlineGeometry,
         pending_bytes: Vec<u8>,
         consecutive_zero_reads: u8,
+        wake_pipe: Option<WakePipe>,
     }
 
     impl RawTtyBackend {
@@ -217,9 +223,10 @@ mod imp {
                 orig_termios: None,
                 prev_sigwinch: None,
                 in_raw: false,
-                geom: InlineGeometry::new(),
-                pending_bytes: Vec::with_capacity(64),
+                geom: InlineGeometry::default(),
+                pending_bytes: Vec::with_capacity(1024),
                 consecutive_zero_reads: 0,
+                wake_pipe: None,
             })
         }
 
@@ -521,21 +528,30 @@ mod imp {
                 return Ok(Some(TermEvent::Key(key)));
             }
             let raw_fd = self.fd.as_raw_fd();
-            match poll_tty_readable(raw_fd, timeout_ms)? {
-                PollOutcome::Interrupted => {
+            let wake_fd = self.wake_pipe.as_ref().map(WakePipe::read_raw_fd);
+            match poll_tty_or_wake_readable(raw_fd, wake_fd, timeout_ms)? {
+                TtyPollOutcome::Interrupted => {
                     self.consecutive_zero_reads = 0;
                     Ok(self.take_pending_resize())
                 }
-                PollOutcome::Timeout => {
+                TtyPollOutcome::Timeout => {
                     self.consecutive_zero_reads = 0;
                     Ok(None)
                 }
-                PollOutcome::Closed => Err(io::Error::new(
+                TtyPollOutcome::Closed => Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "/dev/tty descriptor closed",
                 )),
-                PollOutcome::Ready => {
-                    let mut buf = [0u8; 64];
+                TtyPollOutcome::Ready { tty, wake } => {
+                    if wake {
+                        if let Some(ref wp) = self.wake_pipe {
+                            wp.drain();
+                        }
+                    }
+                    if !tty {
+                        return Ok(None);
+                    }
+                    let mut buf = [0u8; 1024];
                     match read_fd(raw_fd, &mut buf) {
                         Ok(0) => {
                             // Guard against a single spurious wakeup under VMIN=0/VTIME=0 while
@@ -565,6 +581,38 @@ mod imp {
                     }
                 }
             }
+        }
+
+        fn try_poll_buffered_event(&mut self) -> io::Result<Option<TermEvent>> {
+            if let Some(ev) = self.take_pending_resize() {
+                return Ok(Some(ev));
+            }
+            if let Some(key) = decode_pending_nonblocking(&mut self.pending_bytes) {
+                return Ok(Some(TermEvent::Key(key)));
+            }
+            if !self.pending_bytes.is_empty() {
+                // Incomplete escape or UTF-8 prefix awaits follow-up in `poll_event`.
+                return Ok(None);
+            }
+            let raw_fd = self.fd.as_raw_fd();
+            if matches!(poll_tty_readable(raw_fd, 0), Ok(PollOutcome::Ready)) {
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = read_fd(raw_fd, &mut buf) {
+                    if n > 0 {
+                        self.consecutive_zero_reads = 0;
+                        self.pending_bytes.extend_from_slice(&buf[..n]);
+                        return Ok(
+                            decode_pending_nonblocking(&mut self.pending_bytes).map(TermEvent::Key)
+                        );
+                    }
+                }
+            }
+            Ok(None)
+        }
+
+        fn attach_waker(&mut self, waker: Option<WakePipe>) -> bool {
+            self.wake_pipe = waker;
+            true
         }
 
         fn write_frame(&mut self, frame: &[u8]) -> io::Result<()> {

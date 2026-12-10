@@ -206,7 +206,7 @@ impl FilterPipeline {
 
         let ranked = self.ranker.rank_chunks(chunks, &tiebreaks, config.sort);
         let matched_count = ranked.len();
-        emit_scored_results(&arena, &ranked, config, threads, sink)?;
+        emit_scored_results(&arena, &ranked, config, sink)?;
 
         Ok(FilterStats { matched_count })
     }

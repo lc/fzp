@@ -44,8 +44,8 @@ impl<'a> BatchEmitter<'a> {
         batch_size: usize,
         on_batch: &'a (dyn Fn(WalkedBatch) + Send + Sync),
     ) -> Self {
-        let batch_size = batch_size.max(1);
-        let init_span_cap = batch_size.min(4096);
+        let batch_size = batch_size.clamp(1, 4096);
+        let init_span_cap = batch_size;
         Self {
             current: WalkedBatch::with_capacity(STREAM_SLAB_INIT_CAP, init_span_cap),
             max_slab_bytes: STREAM_SLAB_FLUSH_BYTES,

@@ -15,9 +15,8 @@ use crate::matcher::simd::{
 };
 use crate::ports::{CorpusStore, LineBatch, MatcherScratch, PlanEvaluator};
 use crate::text::ansi::strip_ansi_into;
-use crate::text::ansi_fields::apply_with_nth_ansi_into;
 use crate::text::fields::{apply_with_nth_into, eval_plan_on_nth, TokenSpan};
-use crate::text::{is_fzf_ascii_whitespace, pathname_base_start_runes};
+use crate::text::{is_fzf_ascii_whitespace, leading_ws_runes, pathname_base_start_runes};
 
 /// Dynamic work-stealing chunk size; keeps scheduling fine enough to avoid
 /// tail stragglers on heterogeneous P/E cores.
@@ -188,38 +187,6 @@ pub(super) fn pick_rare_jump_anchor(plan: &QueryPlan, delim: u8) -> Option<RareJ
     }
 
     best.map(|(_, a)| a)
-}
-
-/// Counts leading trimmed whitespace runes consistently with `str::trim()` and
-/// `is_fzf_ascii_whitespace` (including `0x0B` vertical tab and Unicode whitespace).
-#[inline]
-fn leading_ws_runes(line: &[u8], is_ascii: bool) -> u32 {
-    if line.is_empty() {
-        return 0;
-    }
-    if is_ascii {
-        if line[0] > b' ' {
-            return 0;
-        }
-        let mut lead = 0usize;
-        while lead < line.len() && is_fzf_ascii_whitespace(line[lead]) {
-            lead += 1;
-        }
-        return lead.min(u32::MAX as usize) as u32;
-    }
-    if line[0] < 0x80 && !is_fzf_ascii_whitespace(line[0]) {
-        return 0;
-    }
-    let prefix = match std::str::from_utf8(line) {
-        Ok(s) => s,
-        Err(err) => {
-            // Invalid UTF-8 decodes to U+FFFD (non-whitespace), so leading whitespace ends at `valid_up_to`.
-            let valid = err.valid_up_to();
-            std::str::from_utf8(&line[..valid]).unwrap_or("")
-        }
-    };
-    let count = prefix.chars().take_while(|c| c.is_whitespace()).count();
-    count.min(u32::MAX as usize) as u32
 }
 
 /// Subtracts leading trimmed whitespace runes from `min_end` and `end` when `Begin` or `End`
@@ -470,17 +437,42 @@ fn score_span_slice(
     out: &mut Vec<ScoredItem>,
 ) {
     let mut scratch = MatcherScratch::with_capacity(256);
-    for &span in spans {
-        let bytes = corpus.get_bytes(span);
-        let line_ascii = is_all_ascii(bytes);
-        if let Some(tm) = ctx.evaluator.eval_plan_hint(
+    let mut lines_buf: Vec<(u32, u32, bool)> = Vec::with_capacity(LINE_MICRO_BATCH);
+    let mut batch_out: Vec<(usize, TermMatch)> = Vec::with_capacity(LINE_MICRO_BATCH);
+
+    let mut pos = 0usize;
+    while pos < spans.len() {
+        let slab_id = spans[pos].slab_id;
+        let slab = corpus.slab_bytes(slab_id as usize);
+        let batch_start = pos;
+        lines_buf.clear();
+        while pos < spans.len()
+            && spans[pos].slab_id == slab_id
+            && lines_buf.len() < LINE_MICRO_BATCH
+        {
+            let sp = spans[pos];
+            let st = sp.offset as usize;
+            let bytes = &slab[st..st + sp.len as usize];
+            lines_buf.push((sp.offset, sp.len, is_all_ascii(bytes)));
+            pos += 1;
+        }
+        batch_out.clear();
+        ctx.evaluator.eval_lines_batch(
             ctx.plan,
-            bytes,
+            LineBatch {
+                slab,
+                lines: &lines_buf,
+            },
             ctx.scheme,
-            line_ascii,
             ctx.needs_span,
             &mut scratch,
-        ) {
+            &mut batch_out,
+        );
+        for &(lidx, tm) in &batch_out {
+            let sp = spans[batch_start + lidx];
+            let (_, _, line_ascii) = lines_buf[lidx];
+            let st = sp.offset as usize;
+            let bytes = &slab[st..st + sp.len as usize];
             out.push(make_scored_item(
                 bytes,
                 line_ascii,
@@ -488,9 +480,9 @@ fn score_span_slice(
                 ctx.needs_pathname,
                 ctx.trim_begin,
                 ItemLoc {
-                    item_index: span.index,
-                    slab_id: span.slab_id,
-                    offset: span.offset,
+                    item_index: sp.index,
+                    slab_id: sp.slab_id,
+                    offset: sp.offset,
                 },
             ));
         }
@@ -545,15 +537,6 @@ where
     parts.into_iter().filter(|v| !v.is_empty()).collect()
 }
 
-fn flatten_chunks(chunks: Vec<Vec<ScoredItem>>) -> Vec<ScoredItem> {
-    let total: usize = chunks.iter().map(Vec::len).sum();
-    let mut merged = Vec::with_capacity(total);
-    for chunk in chunks {
-        merged.extend(chunk);
-    }
-    merged
-}
-
 pub(super) fn score_spans_parallel_chunks(
     corpus: &dyn CorpusStore,
     spans: &[ItemSpan],
@@ -563,15 +546,6 @@ pub(super) fn score_spans_parallel_chunks(
     score_spans_parallel_with(spans, max_threads, |slice, out| {
         score_span_slice(corpus, slice, ctx, out);
     })
-}
-
-pub(super) fn score_spans_parallel(
-    corpus: &dyn CorpusStore,
-    spans: &[ItemSpan],
-    ctx: &EvalCtx<'_>,
-    max_threads: usize,
-) -> Vec<ScoredItem> {
-    flatten_chunks(score_spans_parallel_chunks(corpus, spans, ctx, max_threads))
 }
 
 /// Evaluates a raw line under `--ansi`, `--nth`, or `--with-nth` transforms,
@@ -584,31 +558,20 @@ fn eval_line_transformed(
     scratch: &mut TransformScratch,
     loc: ItemLoc,
 ) -> Option<ScoredItem> {
-    let view: &[u8] = if config.ansi && !config.field_transform.with_nth.is_empty() {
-        apply_with_nth_ansi_into(
-            raw,
-            &config.field_transform.delimiter,
-            &config.field_transform.with_nth,
-            &mut scratch.ansi_scratch,
-            &mut scratch.display_scratch,
-        );
-        scratch.display_scratch.as_slice()
+    let clean = if config.ansi {
+        strip_ansi_into(raw, &mut scratch.ansi_scratch)
     } else {
-        let clean = if config.ansi {
-            strip_ansi_into(raw, &mut scratch.ansi_scratch)
-        } else {
-            raw
-        };
-        if !config.field_transform.with_nth.is_empty() {
-            apply_with_nth_into(
-                clean,
-                &config.field_transform,
-                &mut scratch.tokens,
-                &mut scratch.display_scratch,
-            )
-        } else {
-            clean
-        }
+        raw
+    };
+    let view: &[u8] = if !config.field_transform.with_nth.is_empty() {
+        apply_with_nth_into(
+            clean,
+            &config.field_transform,
+            &mut scratch.tokens,
+            &mut scratch.display_scratch,
+        )
+    } else {
+        clean
     };
     let tm = eval_plan_on_nth(
         ctx.plan,
@@ -719,20 +682,4 @@ pub(super) fn score_spans_parallel_chunks_transformed(
     score_spans_parallel_with(spans, max_threads, |slice, out| {
         score_span_slice_transformed(corpus, slice, ctx, config, out);
     })
-}
-
-pub(super) fn score_spans_parallel_transformed(
-    corpus: &dyn CorpusStore,
-    spans: &[ItemSpan],
-    ctx: &EvalCtx<'_>,
-    config: &SearchConfig,
-    max_threads: usize,
-) -> Vec<ScoredItem> {
-    flatten_chunks(score_spans_parallel_chunks_transformed(
-        corpus,
-        spans,
-        ctx,
-        config,
-        max_threads,
-    ))
 }

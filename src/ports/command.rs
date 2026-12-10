@@ -29,6 +29,9 @@ pub trait PreviewRunner: Send {
 
     /// Non-blocking poll for the latest preview output snapshot.
     fn poll_update(&mut self) -> Option<PreviewSnapshot>;
+
+    /// Registers an optional wakeup callback invoked whenever a new snapshot is published.
+    fn set_on_update(&mut self, _on_update: Option<Arc<dyn Fn() + Send + Sync>>) {}
 }
 
 /// Subprocess executor for `--bind` actions (`execute`, `execute-silent`, `become`, `reload`).

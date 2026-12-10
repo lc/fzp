@@ -123,31 +123,3 @@ impl TermMatch {
         }
     }
 }
-
-/// Compact 16-byte match for single-slab length tiebreak.
-/// Within one slab, byte offset preserves input line order.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Scored16 {
-    pub score: i32,
-    pub offset: u32,
-    pub item_len: u32,
-    pub sort_len: u32,
-}
-
-/// Compact 24-byte match for single-slab `pathname,length` tiebreak.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Scored24 {
-    pub score: i32,
-    pub offset: u32,
-    pub item_len: u32,
-    pub sort_len: u32,
-    pub pathname_key: u32,
-    pub item_index: u32,
-}
-
-const _: () = {
-    assert!(std::mem::size_of::<Scored16>() == 16);
-    assert!(std::mem::size_of::<Scored24>() == 24);
-};

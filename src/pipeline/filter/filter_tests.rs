@@ -195,7 +195,7 @@ fn utf8_rune_unit_tiebreaks_end_begin_and_pathname() {
         vec!["\u{3000}foo", "xfoo"]
     );
 
-    // Pathname tiebreak on both general `ScoredItem` and compact `Scored24` (`pathname,length`).
+    // Pathname tiebreak (`pathname` and `pathname,length`).
     let path_cfg = SearchConfig {
         tiebreaks: vec![TiebreakCriterion::Pathname],
         explicit_tiebreak: true,

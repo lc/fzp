@@ -590,10 +590,12 @@ fn parallel_walker_streaming_callback_panic_propagates_without_deadlock() {
 }
 
 /// Wrapper returning `(dev = 0, ino = 0)` to simulate platforms without POSIX inode metadata.
+#[cfg(unix)]
 struct ZeroIdentityReader {
     inner: Arc<dyn OsDirReader>,
 }
 
+#[cfg(unix)]
 impl OsDirReader for ZeroIdentityReader {
     fn open_dir(&self, path: &[u8]) -> Option<DirHandle> {
         self.inner.open_dir(path)

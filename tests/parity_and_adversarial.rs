@@ -880,7 +880,7 @@ fn streaming_pipe_handles_fragmented_utf8_eintr_errors_recycling_and_matches_cor
 }
 
 #[test]
-fn pipelined_wave_emit_cancels_cleanly_on_broken_pipe_without_deadlock() {
+fn filter_emit_stops_cleanly_on_broken_pipe() {
     use fzp::ports::ResultSink;
     use std::io;
 
@@ -905,7 +905,7 @@ fn pipelined_wave_emit_cancels_cleanly_on_broken_pipe_without_deadlock() {
         }
     }
 
-    // More than 100k matching lines exercises multi-wave pipelined emission.
+    // Large match set exercises broken-pipe propagation during result emission.
     let mut data = Vec::with_capacity(4_000_000);
     for i in 0..120_000usize {
         data.extend_from_slice(format!("src/pkg_{i:06}/main_module.rs\n").as_bytes());

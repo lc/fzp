@@ -42,15 +42,17 @@ pub(super) struct InlineGeometry {
     pub allocated_rows: u16,
 }
 
-impl InlineGeometry {
-    pub(super) fn new() -> Self {
+impl Default for InlineGeometry {
+    fn default() -> Self {
         Self {
             screen_mode: ScreenMode::Alternate,
             origin_row: 1,
             allocated_rows: 0,
         }
     }
+}
 
+impl InlineGeometry {
     pub(super) fn set_screen_mode(&mut self, mode: ScreenMode) {
         self.screen_mode = mode;
         self.origin_row = 1;
@@ -247,7 +249,7 @@ mod tests {
 
     #[test]
     fn adaptive_enter_starts_at_min_rows_and_preserves_height_across_resume() {
-        let mut geom = InlineGeometry::new();
+        let mut geom = InlineGeometry::default();
         geom.set_screen_mode(ScreenMode::Inline {
             height: HeightSpec::AdaptivePercent(50),
             min_height: 4,
@@ -304,7 +306,7 @@ mod tests {
 
     #[test]
     fn dynamic_resize_recomputes_percent_cap_and_clamps_origin() {
-        let mut geom = InlineGeometry::new();
+        let mut geom = InlineGeometry::default();
         geom.set_screen_mode(ScreenMode::Inline {
             height: HeightSpec::AdaptivePercent(50),
             min_height: 4,
@@ -332,7 +334,7 @@ mod tests {
 
     #[test]
     fn adaptive_shrink_clears_only_released_rows() {
-        let mut geom = InlineGeometry::new();
+        let mut geom = InlineGeometry::default();
         geom.set_screen_mode(ScreenMode::Inline {
             height: HeightSpec::AdaptiveFixed(10),
             min_height: 4,
@@ -360,7 +362,7 @@ mod tests {
 
     #[test]
     fn set_screen_mode_resets_allocated_rows_across_mode_switches() {
-        let mut geom = InlineGeometry::new();
+        let mut geom = InlineGeometry::default();
         geom.set_screen_mode(ScreenMode::Inline {
             height: HeightSpec::Fixed(10),
             min_height: 4,

@@ -5,41 +5,48 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::domain::WalkedBatch;
-use crate::matcher::simd::find_byte;
+use crate::matcher::simd::{find_byte, rfind_byte};
 #[cfg(unix)]
 use crate::sys_poll::{poll_readable, read_fd, PollOutcome};
 
-const STREAM_READ_BUF_BYTES: usize = 64 * 1024;
-const STREAM_BATCH_MAX_BYTES: usize = 64 * 1024;
-const STREAM_BATCH_MAX_LINES: usize = 2048;
-const STREAM_CHANNEL_CAPACITY: usize = 16;
+pub(crate) const STREAM_READ_BUF_BYTES: usize = 256 * 1024;
+pub(crate) const STREAM_BATCH_MAX_BYTES: usize = 256 * 1024;
+pub(crate) const STREAM_BATCH_MAX_LINES: usize = 4096;
+pub(crate) const STREAM_CHANNEL_CAPACITY: usize = 64;
 const FLUSH_TIMEOUT: Duration = Duration::from_millis(10);
 #[cfg(unix)]
 const POLL_TIMEOUT_MS: i32 = 10;
+const FULL_SEND_YIELD_SPINS: u8 = 4;
 
-/// Allocates a 64 KiB read buffer with every page faulted into RAM eagerly.
+/// Allocates a read buffer with every page faulted into RAM eagerly.
 /// Non-zero fill prevents lazy zero-page `calloc` mappings that trigger minor
 /// page faults inside XNU `copyout` while holding `PIPE_LOCK`.
-fn prefaulted_read_buf() -> Box<[u8]> {
+pub(crate) fn prefaulted_read_buf() -> Box<[u8]> {
     vec![1u8; STREAM_READ_BUF_BYTES].into_boxed_slice()
 }
 
-/// Sends `batch` with backpressure while polling `cancel` so cancellation cannot
+/// Sends `batch` with backpressure while polling `is_aborted` so cancellation cannot
 /// deadlock when a bounded channel is full and the consumer has not dropped `rx`.
-fn send_batch(
+pub(crate) fn send_batch_while<F: Fn() -> bool>(
     tx: &mpsc::SyncSender<WalkedBatch>,
     mut batch: WalkedBatch,
-    cancel: &AtomicBool,
+    is_aborted: &F,
 ) -> bool {
+    let mut yields: u8 = 0;
     loop {
-        if cancel.load(Ordering::Acquire) {
+        if is_aborted() {
             return false;
         }
         match tx.try_send(batch) {
             Ok(()) => return true,
             Err(mpsc::TrySendError::Full(b)) => {
                 batch = b;
-                thread::sleep(Duration::from_millis(1));
+                if yields < FULL_SEND_YIELD_SPINS {
+                    yields += 1;
+                    thread::yield_now();
+                } else {
+                    thread::sleep(Duration::from_millis(1));
+                }
             }
             Err(mpsc::TrySendError::Disconnected(_)) => return false,
         }
@@ -48,38 +55,47 @@ fn send_batch(
 
 /// Splits raw byte chunks strictly on `delimiter` into contiguous `WalkedBatch`es,
 /// carrying incomplete trailing records across chunk boundaries.
-struct BatchAccumulator {
+///
+/// Producer invariants enforced on every emitted batch:
+/// - `batch.spans.len() <= STREAM_BATCH_MAX_LINES` (4096, guaranteed `<= u16::MAX`).
+/// - Every multi-record batch has uniform `sep_pad = 1` (each record is followed by
+///   one `delimiter` byte in `slab`), so `ItemChunk::from_walked_batch` ingests it zero-copy.
+/// - Oversized records (`>= STREAM_BATCH_MAX_BYTES`, up to `u32::MAX`) emit as singleton
+///   batches (`spans.len() == 1`) by moving `carry` directly without double-copying.
+pub(crate) struct BatchAccumulator {
     batch: WalkedBatch,
     carry: Vec<u8>,
     delimiter: u8,
     batch_start: Option<Instant>,
+    ema_span_cap: usize,
 }
 
 impl BatchAccumulator {
-    fn new(delimiter: u8) -> Self {
+    pub(crate) fn new(delimiter: u8) -> Self {
         Self {
             batch: WalkedBatch::with_capacity(4096, 64),
             carry: Vec::new(),
             delimiter,
             batch_start: None,
+            ema_span_cap: 64,
         }
     }
 
     #[cfg(unix)]
     #[inline]
-    fn has_pending(&self) -> bool {
+    pub(crate) fn has_pending(&self) -> bool {
         !self.batch.is_empty()
     }
 
     #[inline]
-    fn should_flush_timeout(&self) -> bool {
+    pub(crate) fn should_flush_timeout(&self) -> bool {
         self.batch_start
             .map(|t| t.elapsed() >= FLUSH_TIMEOUT)
             .unwrap_or(false)
     }
 
     #[cfg(unix)]
-    fn next_poll_timeout_ms(&self) -> i32 {
+    pub(crate) fn next_poll_timeout_ms(&self) -> i32 {
         match self.batch_start {
             Some(start) => {
                 let rem = FLUSH_TIMEOUT.saturating_sub(start.elapsed());
@@ -93,38 +109,86 @@ impl BatchAccumulator {
         }
     }
 
-    fn flush(&mut self, tx: &mpsc::SyncSender<WalkedBatch>, cancel: &AtomicBool) -> bool {
+    fn flush_with_mode<F: Fn() -> bool>(
+        &mut self,
+        tx: &mpsc::SyncSender<WalkedBatch>,
+        is_aborted: &F,
+        full_batch: bool,
+    ) -> bool {
         self.batch_start = None;
         if self.batch.is_empty() {
-            return !cancel.load(Ordering::Acquire);
+            return !is_aborted();
         }
-        let mut ready = std::mem::replace(&mut self.batch, WalkedBatch::with_capacity(4096, 64));
+        let ready_lines = self.batch.spans.len();
+        let next = if full_batch {
+            let est = ready_lines.saturating_add(ready_lines / 8);
+            self.ema_span_cap = est.clamp(64, STREAM_BATCH_MAX_LINES);
+            WalkedBatch::with_capacity(STREAM_BATCH_MAX_BYTES, self.ema_span_cap)
+        } else {
+            WalkedBatch::with_capacity(4096, 64)
+        };
+        let mut ready = std::mem::replace(&mut self.batch, next);
         // Compact sparse slabs flushed early during slow-producer pauses so the
-        // interactive arena does not retain unused capacity per small batch.
+        // chunk store does not retain unused capacity per trickle batch.
         if ready.slab.len().saturating_mul(2) < ready.slab.capacity() {
             ready.slab.shrink_to_fit();
         }
         if ready.spans.len().saturating_mul(2) < ready.spans.capacity() {
             ready.spans.shrink_to_fit();
         }
-        send_batch(tx, ready, cancel)
+        send_batch_while(tx, ready, is_aborted)
     }
 
-    fn push_record(
+    pub(crate) fn flush<F: Fn() -> bool>(
+        &mut self,
+        tx: &mpsc::SyncSender<WalkedBatch>,
+        is_aborted: &F,
+    ) -> bool {
+        self.flush_with_mode(tx, is_aborted, false)
+    }
+
+    /// Emits an owned giant record (`>= STREAM_BATCH_MAX_BYTES`, `<= u32::MAX`) as a
+    /// zero-copy singleton batch so `carry` neither double-copies nor pins huge capacity.
+    fn emit_owned_giant<F: Fn() -> bool>(
+        &mut self,
+        slab: Vec<u8>,
+        tx: &mpsc::SyncSender<WalkedBatch>,
+        is_aborted: &F,
+    ) -> bool {
+        let len = slab.len();
+        if len > u32::MAX as usize {
+            return !is_aborted();
+        }
+        if !self.batch.is_empty() && !self.flush_with_mode(tx, is_aborted, true) {
+            return false;
+        }
+        let singleton = WalkedBatch {
+            slab,
+            spans: vec![(0, len as u32)],
+        };
+        send_batch_while(tx, singleton, is_aborted)
+    }
+
+    fn push_record<F: Fn() -> bool>(
         &mut self,
         record: &[u8],
         tx: &mpsc::SyncSender<WalkedBatch>,
-        cancel: &AtomicBool,
+        is_aborted: &F,
     ) -> bool {
         let len = record.len();
         if len > u32::MAX as usize {
             return true;
         }
+        if len >= STREAM_BATCH_MAX_BYTES {
+            return self.emit_owned_giant(record.to_vec(), tx, is_aborted);
+        }
+        let needed = len + 1;
         let cur_bytes = self.batch.slab.len();
         if !self.batch.is_empty()
-            && (cur_bytes.saturating_add(len) > STREAM_BATCH_MAX_BYTES
-                || cur_bytes.saturating_add(len) > u32::MAX as usize)
-            && !self.flush(tx, cancel)
+            && (cur_bytes.saturating_add(needed) > STREAM_BATCH_MAX_BYTES
+                || cur_bytes.saturating_add(needed) > u32::MAX as usize
+                || self.batch.spans.len() >= STREAM_BATCH_MAX_LINES)
+            && !self.flush_with_mode(tx, is_aborted, true)
         {
             return false;
         }
@@ -133,60 +197,227 @@ impl BatchAccumulator {
         }
         let off = self.batch.slab.len() as u32;
         self.batch.slab.extend_from_slice(record);
+        self.batch.slab.push(self.delimiter);
         self.batch.spans.push((off, len as u32));
         if self.batch.spans.len() >= STREAM_BATCH_MAX_LINES
             || self.batch.slab.len() >= STREAM_BATCH_MAX_BYTES
         {
-            return self.flush(tx, cancel);
+            return self.flush_with_mode(tx, is_aborted, true);
         }
         true
     }
 
-    fn ingest_chunk(
+    pub(crate) fn ingest_chunk<F: Fn() -> bool>(
         &mut self,
         chunk: &[u8],
         tx: &mpsc::SyncSender<WalkedBatch>,
-        cancel: &AtomicBool,
+        is_aborted: &F,
     ) -> bool {
         let mut pos = 0usize;
-        while pos < chunk.len() {
-            match find_byte(&chunk[pos..], self.delimiter) {
+        if !self.carry.is_empty() {
+            match find_byte(chunk, self.delimiter) {
                 Some(rel) => {
-                    let end = pos + rel;
-                    let seg = &chunk[pos..end];
-                    if self.carry.is_empty() {
-                        if !self.push_record(seg, tx, cancel) {
+                    self.carry.extend_from_slice(&chunk[..rel]);
+                    if self.carry.len() >= STREAM_BATCH_MAX_BYTES {
+                        let owned = std::mem::take(&mut self.carry);
+                        if !self.emit_owned_giant(owned, tx, is_aborted) {
                             return false;
                         }
                     } else {
-                        self.carry.extend_from_slice(seg);
                         let record = std::mem::take(&mut self.carry);
-                        let ok = self.push_record(&record, tx, cancel);
+                        let ok = self.push_record(&record, tx, is_aborted);
                         self.carry = record;
                         self.carry.clear();
                         if !ok {
                             return false;
                         }
                     }
-                    pos = end + 1;
+                    pos = rel + 1;
                 }
                 None => {
-                    self.carry.extend_from_slice(&chunk[pos..]);
+                    self.carry.extend_from_slice(chunk);
+                    return true;
+                }
+            }
+        }
+
+        if pos >= chunk.len() {
+            return true;
+        }
+        let rem = &chunk[pos..];
+        let Some(last_delim) = rfind_byte(rem, self.delimiter) else {
+            self.carry.extend_from_slice(rem);
+            return true;
+        };
+
+        let complete = &rem[..last_delim + 1];
+        let tail = &rem[last_delim + 1..];
+
+        // Bulk-copy complete delimited segments while strictly enforcing both
+        // `STREAM_BATCH_MAX_BYTES` and `STREAM_BATCH_MAX_LINES` (4096) with uniform `sep_pad = 1`.
+        let mut slice_start = 0usize;
+        while slice_start < complete.len() {
+            if (self.batch.spans.len() >= STREAM_BATCH_MAX_LINES
+                || self.batch.slab.len() >= STREAM_BATCH_MAX_BYTES)
+                && !self.flush_with_mode(tx, is_aborted, true)
+            {
+                return false;
+            }
+            let rem_lines = STREAM_BATCH_MAX_LINES - self.batch.spans.len();
+            let rem_bytes = STREAM_BATCH_MAX_BYTES.saturating_sub(self.batch.slab.len());
+            let base_off = self.batch.slab.len() as u32;
+            let batch_was_empty = self.batch.is_empty();
+
+            let mut cur = slice_start;
+            let mut count = 0usize;
+            let mut skipped_oversized = false;
+            while cur < complete.len() && count < rem_lines {
+                let rel = match find_byte(&complete[cur..], self.delimiter) {
+                    Some(r) => r,
+                    None => break,
+                };
+                let next_cur = cur + rel + 1;
+                if rel > u32::MAX as usize {
+                    if count == 0 {
+                        slice_start = next_cur;
+                        skipped_oversized = true;
+                    }
+                    break;
+                }
+                let span_bytes = next_cur - slice_start;
+                if span_bytes > rem_bytes && (!batch_was_empty || count > 0) {
+                    break;
+                }
+                let rec_off = base_off + (cur - slice_start) as u32;
+                self.batch.spans.push((rec_off, rel as u32));
+                cur = next_cur;
+                count += 1;
+                if span_bytes >= rem_bytes {
                     break;
                 }
             }
+
+            if skipped_oversized {
+                continue;
+            }
+            if count == 0 {
+                // Non-empty batch could not fit the next record; flush and retry into a fresh batch.
+                if !self.flush_with_mode(tx, is_aborted, true) {
+                    return false;
+                }
+                continue;
+            }
+            if batch_was_empty {
+                self.batch_start = Some(Instant::now());
+            }
+            self.batch
+                .slab
+                .extend_from_slice(&complete[slice_start..cur]);
+            slice_start = cur;
+            if (self.batch.spans.len() >= STREAM_BATCH_MAX_LINES
+                || self.batch.slab.len() >= STREAM_BATCH_MAX_BYTES)
+                && !self.flush_with_mode(tx, is_aborted, true)
+            {
+                return false;
+            }
+        }
+
+        if !tail.is_empty() {
+            self.carry.extend_from_slice(tail);
         }
         true
     }
 
-    fn finish(&mut self, tx: &mpsc::SyncSender<WalkedBatch>, cancel: &AtomicBool) -> bool {
+    pub(crate) fn finish<F: Fn() -> bool>(
+        &mut self,
+        tx: &mpsc::SyncSender<WalkedBatch>,
+        is_aborted: &F,
+    ) -> bool {
         if !self.carry.is_empty() {
-            let record = std::mem::take(&mut self.carry);
-            if !self.push_record(&record, tx, cancel) {
+            let owned = std::mem::take(&mut self.carry);
+            if owned.len() >= STREAM_BATCH_MAX_BYTES {
+                if !self.emit_owned_giant(owned, tx, is_aborted) {
+                    return false;
+                }
+            } else if !self.push_record(&owned, tx, is_aborted) {
                 return false;
             }
         }
-        self.flush(tx, cancel)
+        self.flush(tx, is_aborted)
+    }
+}
+
+/// Streams delimiter-separated batches from a raw Unix file descriptor without
+/// taking ownership of `fd`.
+///
+/// When `finish_on_error` is `true`, poll/read errors flush any trailing carry and return
+/// `acc.finish(..)`; when `false` (subprocess reload pipes), errors flush pending records
+/// and return `false` so the caller force-kills the child process group.
+#[cfg(unix)]
+pub(crate) fn stream_unix_fd_while<F: Fn() -> bool>(
+    fd: std::ffi::c_int,
+    delimiter: u8,
+    finish_on_error: bool,
+    is_aborted: &F,
+    tx: &mpsc::SyncSender<WalkedBatch>,
+) -> bool {
+    let mut read_buf = prefaulted_read_buf();
+    let mut acc = BatchAccumulator::new(delimiter);
+
+    loop {
+        if is_aborted() {
+            return false;
+        }
+
+        if acc.should_flush_timeout() && !acc.flush(tx, is_aborted) {
+            return false;
+        }
+
+        let timeout_ms = acc.next_poll_timeout_ms();
+        match poll_readable(fd, timeout_ms) {
+            Ok(PollOutcome::Ready) => {}
+            Ok(PollOutcome::Interrupted) => continue,
+            Ok(PollOutcome::Timeout) => {
+                if acc.has_pending() && !acc.flush(tx, is_aborted) {
+                    return false;
+                }
+                continue;
+            }
+            Ok(PollOutcome::Closed) | Err(_) => {
+                return if finish_on_error {
+                    acc.finish(tx, is_aborted)
+                } else {
+                    let _ = acc.flush(tx, is_aborted);
+                    false
+                };
+            }
+        }
+
+        let n = match read_fd(fd, &mut read_buf) {
+            Ok(0) => return acc.finish(tx, is_aborted),
+            Ok(n) => n,
+            Err(e)
+                if e.kind() == io::ErrorKind::Interrupted
+                    || e.kind() == io::ErrorKind::WouldBlock =>
+            {
+                continue;
+            }
+            Err(_) => {
+                return if finish_on_error {
+                    acc.finish(tx, is_aborted)
+                } else {
+                    let _ = acc.flush(tx, is_aborted);
+                    false
+                };
+            }
+        };
+
+        if !acc.ingest_chunk(&read_buf[..n], tx, is_aborted) {
+            return false;
+        }
+        if acc.should_flush_timeout() && !acc.flush(tx, is_aborted) {
+            return false;
+        }
     }
 }
 
@@ -200,48 +431,45 @@ pub(crate) fn stream_unix_fd_to_sender(
     cancel: &AtomicBool,
     tx: &mpsc::SyncSender<WalkedBatch>,
 ) -> bool {
+    let is_aborted = || cancel.load(Ordering::Acquire);
+    stream_unix_fd_while(fd, delimiter, true, &is_aborted, tx)
+}
+
+/// Streams delimiter-separated batches from an arbitrary `io::Read` source while
+/// polling `is_aborted`.
+pub(crate) fn stream_reader_while<R: io::Read, F: Fn() -> bool>(
+    reader: &mut R,
+    delimiter: u8,
+    finish_on_error: bool,
+    is_aborted: &F,
+    tx: &mpsc::SyncSender<WalkedBatch>,
+) -> bool {
     let mut read_buf = prefaulted_read_buf();
     let mut acc = BatchAccumulator::new(delimiter);
 
     loop {
-        if cancel.load(Ordering::Acquire) {
+        if is_aborted() {
             return false;
         }
-
-        if acc.should_flush_timeout() && !acc.flush(tx, cancel) {
-            return false;
-        }
-
-        let timeout_ms = acc.next_poll_timeout_ms();
-        match poll_readable(fd, timeout_ms) {
-            Ok(PollOutcome::Ready) => {}
-            Ok(PollOutcome::Interrupted) => continue,
-            Ok(PollOutcome::Timeout) => {
-                if acc.has_pending() && !acc.flush(tx, cancel) {
+        match reader.read(&mut read_buf) {
+            Ok(0) => return acc.finish(tx, is_aborted),
+            Ok(n) => {
+                if !acc.ingest_chunk(&read_buf[..n], tx, is_aborted) {
                     return false;
                 }
-                continue;
+                if acc.should_flush_timeout() && !acc.flush(tx, is_aborted) {
+                    return false;
+                }
             }
-            Ok(PollOutcome::Closed) | Err(_) => return acc.finish(tx, cancel),
-        }
-
-        let n = match read_fd(fd, &mut read_buf) {
-            Ok(0) => return acc.finish(tx, cancel),
-            Ok(n) => n,
-            Err(e)
-                if e.kind() == io::ErrorKind::Interrupted
-                    || e.kind() == io::ErrorKind::WouldBlock =>
-            {
-                continue;
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                return if finish_on_error {
+                    acc.finish(tx, is_aborted)
+                } else {
+                    let _ = acc.flush(tx, is_aborted);
+                    false
+                };
             }
-            Err(_) => return acc.finish(tx, cancel),
-        };
-
-        if !acc.ingest_chunk(&read_buf[..n], tx, cancel) {
-            return false;
-        }
-        if acc.should_flush_timeout() && !acc.flush(tx, cancel) {
-            return false;
         }
     }
 }
@@ -255,27 +483,8 @@ pub(crate) fn stream_reader_to_sender<R: io::Read>(
     cancel: &AtomicBool,
     tx: &mpsc::SyncSender<WalkedBatch>,
 ) -> bool {
-    let mut read_buf = prefaulted_read_buf();
-    let mut acc = BatchAccumulator::new(delimiter);
-
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            return false;
-        }
-        match reader.read(&mut read_buf) {
-            Ok(0) => return acc.finish(tx, cancel),
-            Ok(n) => {
-                if !acc.ingest_chunk(&read_buf[..n], tx, cancel) {
-                    return false;
-                }
-                if acc.should_flush_timeout() && !acc.flush(tx, cancel) {
-                    return false;
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return acc.finish(tx, cancel),
-        }
-    }
+    let is_aborted = || cancel.load(Ordering::Acquire);
+    stream_reader_while(reader, delimiter, true, &is_aborted, tx)
 }
 
 /// Spawns a background thread streaming delimiter-separated `WalkedBatch`es from

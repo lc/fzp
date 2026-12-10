@@ -1,9 +1,7 @@
 //! Counting-bucket, radix, and histogram top-K rankers implementing exact `fzf` ordering.
 //!
 //! Dispatch overview:
-//! - `compact.rs`: single-slab `--tiebreak=length` (`Scored16`) and `--tiebreak=pathname,length`
-//!   (`Scored24`) paths where byte offset preserves input order.
-//! - `bucket.rs`: general `--filter` ranking over `ScoredItem` using counting/radix fast paths
+//! - `bucket.rs`: `--filter` ranking over `ScoredItem` using counting/radix fast paths
 //!   and parallel LPT bucket sorting.
 //! - `topk.rs`: partial histogram + 3-way partition top-K selection for interactive TUI viewports.
 //! - `meta.rs`: shared metadata folding, chunk grouping, counting sort, and LPT scheduling.
@@ -13,16 +11,11 @@
 //! `compare_scored_items`) serve as the single reference ordering shared by all rankers.
 
 pub mod bucket;
-pub mod compact;
 mod meta;
 mod scatter;
 pub mod topk;
 
 pub use bucket::BucketRanker;
-pub use compact::{
-    compare_scored16, compare_scored24_path, rank_chunks_scored16, rank_chunks_scored24_path,
-    Scored16, Scored24,
-};
 pub use topk::TopKRanker;
 
 use std::cmp::Ordering;

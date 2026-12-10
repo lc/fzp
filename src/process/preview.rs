@@ -36,6 +36,7 @@ struct WorkerShared {
     groups: ProcessGroupRegistry,
     shutdown: AtomicBool,
     snapshot: Mutex<Option<(u64, PreviewSnapshot)>>,
+    on_update: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// Persistent single-worker preview runner with latest-request-wins coalescing,
@@ -60,6 +61,7 @@ impl AsyncPreviewRunner {
             groups: ProcessGroupRegistry::new(),
             shutdown: AtomicBool::new(false),
             snapshot: Mutex::new(None),
+            on_update: Mutex::new(None),
         });
 
         let worker_shared = Arc::clone(&shared);
@@ -130,6 +132,14 @@ impl PreviewRunner for AsyncPreviewRunner {
         }
         Some(snap)
     }
+
+    fn set_on_update(&mut self, on_update: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .shared
+            .on_update
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = on_update;
+    }
 }
 
 impl Drop for AsyncPreviewRunner {
@@ -167,12 +177,26 @@ fn is_stale_seqcst(shared: &WorkerShared, seq: u64, generation: u64) -> bool {
 }
 
 fn publish_snapshot(shared: &WorkerShared, seq: u64, snap: PreviewSnapshot) {
-    let mut guard = shared
-        .snapshot
-        .lock()
-        .expect("preview snapshot mutex poisoned");
-    if !is_stale(shared, seq, snap.generation) {
-        *guard = Some((seq, snap));
+    let mut published = false;
+    {
+        let mut guard = shared
+            .snapshot
+            .lock()
+            .expect("preview snapshot mutex poisoned");
+        if !is_stale(shared, seq, snap.generation) {
+            *guard = Some((seq, snap));
+            published = true;
+        }
+    }
+    if published {
+        let cb = shared
+            .on_update
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(wake) = cb {
+            wake();
+        }
     }
 }
 
@@ -408,7 +432,7 @@ fn spawn_preview_child(command: &str) -> io::Result<(Child, PreviewPipe)> {
     let stdout = child.stdout.take().ok_or_else(|| {
         let _ = child.kill();
         let _ = child.wait();
-        io::Error::new(io::ErrorKind::Other, "preview stdout pipe missing")
+        io::Error::other("preview stdout pipe missing")
     })?;
     Ok((child, stdout))
 }

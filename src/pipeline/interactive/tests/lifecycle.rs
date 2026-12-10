@@ -8,14 +8,15 @@ use crate::domain::{
     SearchConfig,
 };
 use crate::ingest::CorpusArena;
-use crate::matcher::{FzfQueryCompiler, FzfV2Evaluator};
+use crate::matcher::FzfQueryCompiler;
 use crate::ports::{ActionExecutor, KeyCode, QueryCompiler, TermEvent, TermSize};
 
-use super::super::query::{index_static_corpus, recompute_matches};
-use super::super::state::{InitialInput, SessionCtx, SessionState};
+use super::super::cache::CACHED_TOPK_MAX_ITEMS;
+use super::super::query::recompute_matches;
 use super::super::InteractiveOutcome;
 use super::{
-    make_batch, make_controller, RecordingExecutor, RecordingPreviewRunner, ScriptedBackend,
+    make_batch, make_controller, make_static_state, RecordingExecutor, RecordingPreviewRunner,
+    ScriptedBackend,
 };
 
 #[test]
@@ -315,51 +316,69 @@ fn reactive_events_respect_stream_readiness_and_fire_result_unconditionally() {
 
 #[test]
 fn equivalent_refinement_rescores_when_plan_differs_and_skips_when_plan_identical() {
-    let corpus = CorpusArena::from_bytes(b"ab\na_b\n".to_vec());
     let search_cfg = SearchConfig::default();
     let ui_cfg = InteractiveConfig::default();
-    let ctx = SessionCtx::new(&search_cfg, &ui_cfg);
     let compiler = FzfQueryCompiler;
-    let evaluator = FzfV2Evaluator;
 
-    let (all_spans, header_lines) = index_static_corpus(&corpus, &search_cfg);
-    let input = InitialInput {
-        arena: corpus,
-        all_spans,
-        header_lines,
-        rx: None,
-        stream_done: true,
-        cancel: Arc::new(AtomicBool::new(false)),
-    };
-    let initial_plan = compiler.compile("a", &search_cfg);
-    let mut state = SessionState::new(
-        input,
-        initial_plan,
+    let mut state = make_static_state(
+        b"ab\na_b\n".to_vec(),
+        "a",
         TermSize { cols: 80, rows: 24 },
+        &search_cfg,
         &ui_cfg,
     );
-    let mut cache_hits = 0usize;
-    recompute_matches(&mut state, &compiler, &evaluator, &ctx, &mut cache_hits);
-    let score_single = state.matches[0].score;
+    recompute_matches(&mut state, CACHED_TOPK_MAX_ITEMS);
+    let pid_single = state
+        .engine
+        .sync_search_mut()
+        .cache_mut()
+        .classify_plan(&state.current_plan, &compiler)
+        .exact_pid
+        .unwrap();
+    let score_single = state
+        .engine
+        .sync_search_mut()
+        .cache_mut()
+        .get_topk(pid_single)
+        .unwrap()
+        .items[0]
+        .score;
     assert!(score_single > 0);
 
     // Transition "a" -> "a a": equivalent match sets, distinct plans with doubled scores.
-    state.prev_match_spans = state.matches.iter().map(|m| m.span()).collect();
-    let plan_double = compiler.compile("a a", &search_cfg);
-    let old_plan = std::mem::replace(&mut state.current_plan, plan_double);
-    state.prev_plan = Some(old_plan);
-    recompute_matches(&mut state, &compiler, &evaluator, &ctx, &mut cache_hits);
-    assert_eq!(cache_hits, 1);
-    assert_eq!(state.matches[0].score, score_single * 2);
+    state.current_plan = compiler.compile("a a", &search_cfg);
+    recompute_matches(&mut state, CACHED_TOPK_MAX_ITEMS);
+    assert_eq!(state.engine.refinement_cache_hits(), 1);
+    let pid_double = state
+        .engine
+        .sync_search_mut()
+        .cache_mut()
+        .classify_plan(&state.current_plan, &compiler)
+        .exact_pid
+        .unwrap();
+    let score_double = state
+        .engine
+        .sync_search_mut()
+        .cache_mut()
+        .get_topk(pid_double)
+        .unwrap()
+        .items[0]
+        .score;
+    assert_eq!(score_double, score_single * 2);
 
-    // Transition "a a" -> "a a ": identical compiled plans skip rescoring as a cache hit.
-    state.prev_match_spans = state.matches.iter().map(|m| m.span()).collect();
-    let plan_same = compiler.compile("a a ", &search_cfg);
-    let old_plan2 = std::mem::replace(&mut state.current_plan, plan_same);
-    state.prev_plan = Some(old_plan2);
-    recompute_matches(&mut state, &compiler, &evaluator, &ctx, &mut cache_hits);
-    assert_eq!(cache_hits, 2);
-    assert_eq!(state.matches[0].score, score_single * 2);
+    // Transition "a a" -> "a a ": identical compiled plans serve straight from exact cache hit.
+    state.current_plan = compiler.compile("a a ", &search_cfg);
+    recompute_matches(&mut state, CACHED_TOPK_MAX_ITEMS);
+    assert_eq!(state.engine.refinement_cache_hits(), 2);
+    let score_same = state
+        .engine
+        .sync_search_mut()
+        .cache_mut()
+        .get_topk(pid_double)
+        .unwrap()
+        .items[0]
+        .score;
+    assert_eq!(score_same, score_single * 2);
 }
 
 #[test]

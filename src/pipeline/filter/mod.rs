@@ -6,23 +6,17 @@ mod passthrough;
 use std::io::{self, Read};
 use std::sync::Arc;
 
-use crate::domain::{
-    QueryPlan, ScoreScheme, Scored16, Scored24, ScoredItem, SearchConfig, TermMatch,
-    TiebreakCriterion,
-};
+use crate::domain::{QueryPlan, ScoredItem, SearchConfig, TiebreakCriterion};
 use crate::ingest::CorpusArena;
-use crate::matcher::simd::trimmed_char_len_ascii_hint;
 use crate::ports::{
     CorpusStore, PlanEvaluator, PrefixPruner, QueryCompiler, ResultRanker, ResultSink,
 };
-use crate::text::pathname_base_start_runes;
 
-use super::emit::{emit_ranked_slices, emit_scored_results};
+use super::emit::emit_scored_results;
 use super::pipe_stream;
 use super::scan::{
     make_scored_item, needs_match_span, pick_rare_jump_anchor, scan_slab_parallel,
-    scan_slab_parallel_transformed, scan_slab_range, EvalCtx, ItemLoc, RareJumpAnchor,
-    SlabScanSpec,
+    scan_slab_parallel_transformed, scan_slab_range, EvalCtx, ItemLoc, SlabScanSpec,
 };
 
 use passthrough::skip_lines_in_slab;
@@ -45,17 +39,6 @@ pub struct FilterPipeline {
     evaluator: Arc<dyn PlanEvaluator>,
     ranker: Arc<dyn ResultRanker>,
     pruner_factory: PrunerFactory,
-}
-
-struct CompactSlabOptions<'a> {
-    plan: &'a QueryPlan,
-    scheme: ScoreScheme,
-    delim: u8,
-    out_delim: u8,
-    flush_on_empty: bool,
-    rare_anchor: Option<RareJumpAnchor>,
-    needs_span: bool,
-    threads: usize,
 }
 
 impl FilterPipeline {
@@ -96,81 +79,12 @@ impl FilterPipeline {
         let threads = config.resolve_matcher_threads();
         let delim = config.delimiter;
         let scheme = config.scheme;
-        let fast_eligible = config.is_fast_filter_eligible();
         let has_transforms = config.has_line_transforms();
         let rare_anchor = if has_transforms {
             None
         } else {
             pick_rare_jump_anchor(&plan, delim)
         };
-
-        // Single-slab corpora under 4 GiB use compact score records on the fast path.
-        if fast_eligible
-            && corpus.slab_count() == 1
-            && config.sort
-            && self.ranker.supports_compact_single_slab()
-            && corpus.slab_bytes(0).len() <= u32::MAX as usize
-        {
-            let slab = corpus.slab_bytes(0);
-            if slab.is_empty() {
-                if config.print_query {
-                    sink.flush()?;
-                }
-                return Ok(FilterStats { matched_count: 0 });
-            }
-            if is_length_only_tiebreak(&tiebreaks) {
-                let opts = CompactSlabOptions {
-                    plan: &plan,
-                    scheme,
-                    delim,
-                    out_delim: config.output_delimiter,
-                    flush_on_empty: config.print_query,
-                    rare_anchor,
-                    needs_span: false,
-                    threads,
-                };
-                return self.filter_single_slab_compact(
-                    slab,
-                    &opts,
-                    sink,
-                    |off, line, is_ascii, tm| Scored16 {
-                        score: tm.score,
-                        offset: off,
-                        item_len: line.len() as u32,
-                        sort_len: trimmed_char_len_ascii_hint(line, is_ascii),
-                    },
-                    |chunks| self.ranker.rank_chunks_scored16(chunks, true),
-                    |it: &Scored16| (it.offset, it.item_len),
-                );
-            }
-            if is_pathname_length_tiebreak(&tiebreaks) {
-                let opts = CompactSlabOptions {
-                    plan: &plan,
-                    scheme,
-                    delim,
-                    out_delim: config.output_delimiter,
-                    flush_on_empty: config.print_query,
-                    rare_anchor,
-                    needs_span: true,
-                    threads,
-                };
-                return self.filter_single_slab_compact(
-                    slab,
-                    &opts,
-                    sink,
-                    |off, line, is_ascii, tm| Scored24 {
-                        score: tm.score,
-                        offset: off,
-                        item_len: line.len() as u32,
-                        sort_len: trimmed_char_len_ascii_hint(line, is_ascii),
-                        pathname_key: compute_pathname_key(line, is_ascii, tm.begin),
-                        item_index: off,
-                    },
-                    |chunks| self.ranker.rank_chunks_scored24_path(chunks, true),
-                    |it: &Scored24| (it.offset, it.item_len),
-                );
-            }
-        }
 
         let needs_pathname = tiebreaks.contains(&TiebreakCriterion::Pathname);
         let trim_begin = tiebreaks.contains(&TiebreakCriterion::Begin)
@@ -289,76 +203,8 @@ impl FilterPipeline {
 
         let ranked = self.ranker.rank_chunks(all_chunks, &tiebreaks, config.sort);
         let matched_count = ranked.len();
-        emit_scored_results(corpus, &ranked, config, threads, sink)?;
+        emit_scored_results(corpus, &ranked, config, sink)?;
 
-        Ok(FilterStats { matched_count })
-    }
-
-    fn filter_single_slab_compact<T, FBuild, FRank, FSpan>(
-        &self,
-        slab: &[u8],
-        opts: &CompactSlabOptions<'_>,
-        sink: &mut dyn ResultSink,
-        build_item: FBuild,
-        rank: FRank,
-        item_span: FSpan,
-    ) -> io::Result<FilterStats>
-    where
-        T: Send + Sync,
-        FBuild: Fn(u32, &[u8], bool, TermMatch) -> T + Sync,
-        FRank: FnOnce(Vec<Vec<T>>) -> Vec<T>,
-        FSpan: Fn(&T) -> (u32, u32) + Sync,
-    {
-        let scan_spec = SlabScanSpec {
-            delim: opts.delim,
-            rare_anchor: opts.rare_anchor,
-            plan: opts.plan,
-            scheme: opts.scheme,
-            needs_span: opts.needs_span,
-            evaluator: self.evaluator.as_ref(),
-        };
-        let build_ref = &build_item;
-        let slot_blocks = scan_slab_parallel::<T, _>(
-            slab,
-            opts.delim,
-            opts.threads,
-            |start, end, bufs, collector| {
-                scan_slab_range(
-                    slab,
-                    start,
-                    end,
-                    &scan_spec,
-                    bufs,
-                    collector,
-                    |off, line, is_ascii, tm, col| {
-                        col.push(build_ref(off, line, is_ascii, tm));
-                    },
-                );
-            },
-        );
-        let all_chunks: Vec<Vec<T>> = slot_blocks.into_iter().flatten().collect();
-
-        if all_chunks.is_empty() {
-            if opts.flush_on_empty {
-                sink.flush()?;
-            }
-            return Ok(FilterStats { matched_count: 0 });
-        }
-
-        let ranked = rank(all_chunks);
-        let matched_count = ranked.len();
-        emit_ranked_slices(
-            &ranked,
-            |it| {
-                let (off, len) = item_span(it);
-                let s = off as usize;
-                &slab[s..s + len as usize]
-            },
-            |it| item_span(it).1 as usize,
-            opts.out_delim,
-            opts.threads,
-            sink,
-        )?;
         Ok(FilterStats { matched_count })
     }
 
@@ -386,36 +232,5 @@ impl FilterPipeline {
             explicit_tiebreak,
             sink,
         )
-    }
-}
-
-#[inline]
-fn is_length_only_tiebreak(tiebreaks: &[TiebreakCriterion]) -> bool {
-    matches!(
-        tiebreaks,
-        [TiebreakCriterion::Length] | [TiebreakCriterion::Length, TiebreakCriterion::Index]
-    )
-}
-
-#[inline]
-fn is_pathname_length_tiebreak(tiebreaks: &[TiebreakCriterion]) -> bool {
-    matches!(
-        tiebreaks,
-        [TiebreakCriterion::Pathname, TiebreakCriterion::Length]
-            | [
-                TiebreakCriterion::Pathname,
-                TiebreakCriterion::Length,
-                TiebreakCriterion::Index
-            ]
-    )
-}
-
-#[inline]
-fn compute_pathname_key(bytes: &[u8], is_ascii: bool, match_begin: u32) -> u32 {
-    let base_start = pathname_base_start_runes(bytes, is_ascii);
-    if match_begin >= base_start {
-        match_begin - base_start
-    } else {
-        u32::MAX
     }
 }
