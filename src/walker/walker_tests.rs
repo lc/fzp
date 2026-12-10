@@ -497,7 +497,7 @@ fn regular_file_walker_root_emits_normalized_path_and_respects_flags() {
     fs::write(&txt_file, b"hello").unwrap();
 
     let dirty_rs = format!("{}//sub/./main.rs", tree.path().to_string_lossy());
-    let expected_rs = rs_file.to_string_lossy().into_owned();
+    let expected_rs = format!("{}/sub/main.rs", tree.path().to_string_lossy());
     let dirty_txt = format!("{}//sub/./notes.txt", tree.path().to_string_lossy());
 
     for reader in [
