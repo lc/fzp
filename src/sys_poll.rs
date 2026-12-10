@@ -78,6 +78,99 @@ pub fn poll_readable(fd: RawFd, timeout_ms: i32) -> io::Result<PollOutcome> {
     Ok(PollOutcome::Ready)
 }
 
+/// Polls a controlling-terminal (`/dev/tty`) descriptor for readability up to `timeout_ms`.
+///
+/// On macOS, XNU's cloning `/dev/tty` (`ctty`) device does not support `poll(2)` and always
+/// reports `POLLNVAL`, so Darwin must wait with `select(2)` instead.
+#[cfg(target_os = "macos")]
+pub fn poll_tty_readable(fd: RawFd, timeout_ms: i32) -> io::Result<PollOutcome> {
+    const FD_SETSIZE: usize = 1024;
+
+    #[repr(C)]
+    struct FdSet {
+        fds_bits: [i32; FD_SETSIZE / 32],
+    }
+
+    #[repr(C)]
+    struct Timeval {
+        tv_sec: std::ffi::c_long,
+        tv_usec: i32,
+    }
+
+    const _: () = {
+        assert!(std::mem::size_of::<FdSet>() == 128);
+        assert!(std::mem::size_of::<Timeval>() == 16);
+    };
+
+    extern "C" {
+        fn select(
+            nfds: c_int,
+            readfds: *mut FdSet,
+            writefds: *mut FdSet,
+            errorfds: *mut FdSet,
+            timeout: *mut Timeval,
+        ) -> c_int;
+    }
+
+    if fd < 0 {
+        return Ok(PollOutcome::Closed);
+    }
+    let fd_usize = fd as usize;
+    if fd_usize >= FD_SETSIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("/dev/tty fd {fd} exceeds macOS FD_SETSIZE ({FD_SETSIZE})"),
+        ));
+    }
+
+    let mut readfds = FdSet {
+        fds_bits: [0; FD_SETSIZE / 32],
+    };
+    readfds.fds_bits[fd_usize / 32] |= 1i32 << (fd_usize % 32);
+
+    let mut tv = Timeval {
+        tv_sec: (timeout_ms.max(0) / 1000) as std::ffi::c_long,
+        tv_usec: (timeout_ms.max(0) % 1000) * 1000,
+    };
+    let tv_ptr = if timeout_ms < 0 {
+        std::ptr::null_mut()
+    } else {
+        &mut tv as *mut Timeval
+    };
+
+    // SAFETY: `fd < FD_SETSIZE` bounds the bit set in `readfds`, `nfds == fd + 1`,
+    // `writefds`/`errorfds` are null, and `tv_ptr` is either null or points to a valid `Timeval`.
+    let rc = unsafe {
+        select(
+            fd + 1,
+            &mut readfds,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            tv_ptr,
+        )
+    };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            return Ok(PollOutcome::Interrupted);
+        }
+        if err.raw_os_error() == Some(9) {
+            return Ok(PollOutcome::Closed);
+        }
+        return Err(err);
+    }
+    if rc == 0 {
+        return Ok(PollOutcome::Timeout);
+    }
+    Ok(PollOutcome::Ready)
+}
+
+/// Polls a controlling-terminal (`/dev/tty`) descriptor for readability up to `timeout_ms`.
+#[cfg(not(target_os = "macos"))]
+pub fn poll_tty_readable(fd: RawFd, timeout_ms: i32) -> io::Result<PollOutcome> {
+    poll_readable(fd, timeout_ms)
+}
+
 /// Reads up to `buf.len()` bytes from a borrowed Unix file descriptor without taking ownership.
 pub fn read_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
     // SAFETY: `buf` is an exclusively borrowed writable slice of `buf.len()` bytes, and

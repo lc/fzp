@@ -1226,3 +1226,88 @@ fn shell_integration_scripts_emit_valid_zsh_bash_fish() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn interactive_raw_tty_works_in_real_pty() {
+    use std::process::Command;
+
+    let py_ok = Command::new("python3")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !py_ok {
+        return;
+    }
+
+    let fzp_bin = PathBuf::from(env!("CARGO_BIN_EXE_fzp"));
+    let script = r#"
+import fcntl, os, pty, select, subprocess, sys, termios, time
+
+bin_path = sys.argv[1]
+master, slave = pty.openpty()
+def setup():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+r_pipe, w_pipe = os.pipe()
+os.write(w_pipe, b"alpha\nbeta\ngamma\n")
+os.close(w_pipe)
+
+env = os.environ.copy()
+env.pop("FZP_DEFAULT_OPTS", None)
+env.pop("FZF_DEFAULT_OPTS", None)
+p = subprocess.Popen(
+    [bin_path, "--height=40%", "--layout=reverse"],
+    stdin=r_pipe,
+    stdout=subprocess.PIPE,
+    stderr=slave,
+    preexec_fn=setup,
+    env=env,
+)
+os.close(slave)
+os.close(r_pipe)
+
+buf = b""
+dsr_sent = False
+keys_sent = False
+t0 = time.monotonic()
+while time.monotonic() - t0 < 5.0:
+    if select.select([master], [], [], 0.03)[0]:
+        try:
+            chunk = os.read(master, 8192)
+            if chunk:
+                buf += chunk
+                if b"\x1b[6n" in buf and not dsr_sent:
+                    os.write(master, b"\x1b[10;1R")
+                    dsr_sent = True
+        except OSError:
+            pass
+    if p.poll() is not None:
+        break
+    if not keys_sent and time.monotonic() - t0 >= 0.2:
+        os.write(master, b"\x1b[B\r")
+        keys_sent = True
+
+rc = p.poll()
+if rc is None:
+    p.kill()
+stdout_b, _ = p.communicate(timeout=2)
+os.close(master)
+assert rc == 0, f"unexpected rc={rc}, pty={buf!r}"
+assert stdout_b == b"beta\n", f"unexpected stdout={stdout_b!r}"
+"#;
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .arg(&fzp_bin)
+        .output()
+        .expect("failed to run python3 PTY test");
+    assert!(
+        out.status.success(),
+        "real PTY interactive test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}

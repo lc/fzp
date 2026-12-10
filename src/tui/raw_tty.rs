@@ -35,7 +35,7 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use crate::ports::{KeyCode, ScreenMode, TermEvent, TermSize, TerminalBackend};
-    use crate::sys_poll::{poll_readable, read_fd, PollOutcome};
+    use crate::sys_poll::{poll_tty_readable, read_fd, PollOutcome};
     use crate::tui::key_decode::{decode_pending_bytes, extract_dsr_response, needs_followup};
 
     static RESIZE_PENDING: AtomicBool = AtomicBool::new(false);
@@ -154,6 +154,7 @@ mod imp {
         origin_row: u16,
         allocated_rows: u16,
         pending_bytes: Vec<u8>,
+        consecutive_zero_reads: u8,
     }
 
     impl RawTtyBackend {
@@ -175,6 +176,7 @@ mod imp {
                 origin_row: 1,
                 allocated_rows: 0,
                 pending_bytes: Vec::with_capacity(64),
+                consecutive_zero_reads: 0,
             })
         }
 
@@ -217,7 +219,7 @@ mod imp {
                     break;
                 }
                 let rem_ms = (deadline - now).as_millis().min(100) as i32;
-                match poll_readable(raw_fd, rem_ms.max(1)) {
+                match poll_tty_readable(raw_fd, rem_ms.max(1)) {
                     Ok(PollOutcome::Ready) => {}
                     Ok(PollOutcome::Interrupted) => continue,
                     Ok(PollOutcome::Timeout | PollOutcome::Closed) | Err(_) => break,
@@ -252,7 +254,7 @@ mod imp {
                     break;
                 }
                 let rem_ms = (deadline - now).as_millis().min(timeout_ms as u128) as i32;
-                match poll_readable(raw_fd, rem_ms.max(1)) {
+                match poll_tty_readable(raw_fd, rem_ms.max(1)) {
                     Ok(PollOutcome::Ready) => {}
                     Ok(PollOutcome::Interrupted) => continue,
                     Ok(PollOutcome::Timeout | PollOutcome::Closed) | Err(_) => break,
@@ -534,8 +536,9 @@ mod imp {
                 return Ok(Some(TermEvent::Key(key)));
             }
             let raw_fd = self.fd.as_raw_fd();
-            match poll_readable(raw_fd, timeout_ms)? {
+            match poll_tty_readable(raw_fd, timeout_ms)? {
                 PollOutcome::Interrupted => {
+                    self.consecutive_zero_reads = 0;
                     if RESIZE_PENDING.swap(false, Ordering::Relaxed) {
                         let sz = self.size();
                         self.clamp_inline_geometry(sz.rows);
@@ -543,7 +546,10 @@ mod imp {
                     }
                     Ok(None)
                 }
-                PollOutcome::Timeout => Ok(None),
+                PollOutcome::Timeout => {
+                    self.consecutive_zero_reads = 0;
+                    Ok(None)
+                }
                 PollOutcome::Closed => Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "/dev/tty descriptor closed",
@@ -551,15 +557,27 @@ mod imp {
                 PollOutcome::Ready => {
                     let mut buf = [0u8; 64];
                     match read_fd(raw_fd, &mut buf) {
-                        Ok(0) => Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "/dev/tty closed",
-                        )),
+                        Ok(0) => {
+                            // Guard against a single spurious wakeup under VMIN=0/VTIME=0 while
+                            // still exiting promptly (without spinning) on true PTY hangup/EOF.
+                            self.consecutive_zero_reads =
+                                self.consecutive_zero_reads.saturating_add(1);
+                            if self.consecutive_zero_reads >= 2 {
+                                Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "/dev/tty closed",
+                                ))
+                            } else {
+                                Ok(None)
+                            }
+                        }
                         Ok(n) => {
+                            self.consecutive_zero_reads = 0;
                             self.pending_bytes.extend_from_slice(&buf[..n]);
                             Ok(self.decode_next_key().map(TermEvent::Key))
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                            self.consecutive_zero_reads = 0;
                             if RESIZE_PENDING.swap(false, Ordering::Relaxed) {
                                 let sz = self.size();
                                 self.clamp_inline_geometry(sz.rows);
