@@ -638,7 +638,7 @@ fn real_filesystem_symlink_cycle_and_skip_dirs() {
         .filter_filesystem(
             default_os_dir_reader(),
             &wcfg,
-            "cafe",
+            "'cafe",
             &SearchConfig::default(),
             false,
             &mut sink,
@@ -1264,11 +1264,14 @@ fn interactive_streaming_pipe_via_spawn_reader_stream() {
 
 #[test]
 fn shell_integration_scripts_emit_valid_zsh_bash_fish() {
+    #[cfg(unix)]
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
+    #[cfg(unix)]
+    use std::process::Stdio;
 
     let fzp_bin = PathBuf::from(env!("CARGO_BIN_EXE_fzp"));
-    for (flag, shell) in [
+    for (flag, _shell) in [
         ("--zsh", Some("zsh")),
         ("--bash", Some("bash")),
         ("--fish", Some("fish")),
@@ -1277,7 +1280,8 @@ fn shell_integration_scripts_emit_valid_zsh_bash_fish() {
         assert!(out.status.success(), "{flag} failed");
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(text.contains("fzp"), "{flag} script should reference fzp");
-        if let Some(sh) = shell {
+        #[cfg(unix)]
+        if let Some(sh) = _shell {
             if let Ok(mut child) = Command::new(sh)
                 .arg("-n")
                 .stdin(Stdio::piped())
