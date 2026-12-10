@@ -12,8 +12,7 @@ use crate::walker::ParallelWalker;
 
 use super::super::emit::emit_scored_results;
 use super::super::scan::{
-    needs_match_span, score_spans_parallel_chunks, score_spans_parallel_chunks_transformed,
-    EvalCtx,
+    needs_match_span, score_spans_parallel_chunks, score_spans_parallel_chunks_transformed, EvalCtx,
 };
 use super::{FilterPipeline, FilterStats};
 

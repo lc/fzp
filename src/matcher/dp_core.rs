@@ -29,7 +29,13 @@ impl DpScore for i16 {
 
     #[inline(always)]
     fn step_gap(left_h: Self, in_gap: bool) -> Self {
-        (left_h + if in_gap { SCORE_GAP_EXTENSION } else { SCORE_GAP_START }).max(0)
+        (left_h
+            + if in_gap {
+                SCORE_GAP_EXTENSION
+            } else {
+                SCORE_GAP_START
+            })
+        .max(0)
     }
 
     #[inline(always)]
@@ -217,8 +223,7 @@ pub(super) fn run_rolling_dp<S: DpScore, C: DpConsec>(
                     b_row[col] = left_b;
                     left_h = s1;
                     in_gap = false;
-                    if is_last_row
-                        && ((forward && s1 > max_score) || (!forward && s1 >= max_score))
+                    if is_last_row && ((forward && s1 > max_score) || (!forward && s1 >= max_score))
                     {
                         max_score = s1;
                         max_score_pos = col;
@@ -353,8 +358,7 @@ pub(super) fn run_matrix_dp<S: DpScore, C: DpConsec>(
                     c_mat[curr_row_off + col] = C::from_usize(c);
                     left_h = s1;
                     in_gap = false;
-                    if is_last_row
-                        && ((forward && s1 > max_score) || (!forward && s1 >= max_score))
+                    if is_last_row && ((forward && s1 > max_score) || (!forward && s1 >= max_score))
                     {
                         max_score = s1;
                         max_score_pos = col;

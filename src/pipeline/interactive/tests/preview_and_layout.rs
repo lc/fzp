@@ -2,8 +2,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use crate::domain::{
-    BindAction, BindEvent, BorderStyle, HeightSpec, InteractiveConfig, KeyBinding,
-    PreviewPosition, PreviewSpec, PreviewWindowSpec, SearchConfig,
+    BindAction, BindEvent, BorderStyle, HeightSpec, InteractiveConfig, KeyBinding, PreviewPosition,
+    PreviewSpec, PreviewWindowSpec, SearchConfig,
 };
 use crate::ingest::CorpusArena;
 use crate::matcher::{FzfQueryCompiler, FzfV2Evaluator};
@@ -70,7 +70,13 @@ fn preview_scroll_monotonic_overflow_safe_hidden_guard_and_follow_override() {
         &ui_cfg,
     );
     let mut hits = 0usize;
-    recompute_matches(&mut state, &FzfQueryCompiler, &FzfV2Evaluator, &ctx, &mut hits);
+    recompute_matches(
+        &mut state,
+        &FzfQueryCompiler,
+        &FzfV2Evaluator,
+        &ctx,
+        &mut hits,
+    );
 
     let preview_rows = 10usize;
     assert_eq!(preview_max_scroll(30, preview_rows), 20);
@@ -92,7 +98,11 @@ fn preview_scroll_monotonic_overflow_safe_hidden_guard_and_follow_override() {
     assert!(state.preview_user_scrolled);
 
     // Delivering snapshot 2 (40 lines) preserves manual scroll offset 17.
-    shared_preview.lock().unwrap().snapshots.push_back(rest[0].clone());
+    shared_preview
+        .lock()
+        .unwrap()
+        .snapshots
+        .push_back(rest[0].clone());
     ctrl.sync_preview(&mut state, &ctx, preview_rows);
     assert_eq!(state.preview_scroll, 17);
 
@@ -116,7 +126,11 @@ fn preview_scroll_monotonic_overflow_safe_hidden_guard_and_follow_override() {
     assert!(!state.preview_user_scrolled);
 
     // Delivering snapshot 3 (50 lines) resumes follow mode to 40.
-    shared_preview.lock().unwrap().snapshots.push_back(rest[1].clone());
+    shared_preview
+        .lock()
+        .unwrap()
+        .snapshots
+        .push_back(rest[1].clone());
     ctrl.sync_preview(&mut state, &ctx, preview_rows);
     assert_eq!(state.preview_scroll, 40);
 
@@ -322,7 +336,13 @@ fn adaptive_height_vertical_preview_math_and_resize_or_execute_resync() {
     );
     let ctx = SessionCtx::new(&search_cfg, &ui_pct);
     let mut hits = 0usize;
-    recompute_matches(&mut state, &FzfQueryCompiler, &FzfV2Evaluator, &ctx, &mut hits);
+    recompute_matches(
+        &mut state,
+        &FzfQueryCompiler,
+        &FzfV2Evaluator,
+        &ctx,
+        &mut hits,
+    );
     update_adaptive_height(&mut state, &mut tty_pct, &ui_pct).unwrap();
     assert_eq!(tty_pct.adaptive_row_calls, vec![8]);
     let geom = compute_frame_geometry(&state, &tty_pct, &ui_pct);

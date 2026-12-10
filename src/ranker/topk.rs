@@ -145,7 +145,8 @@ mod tests {
             let pathname_base_start = (x >> 24) as u32 % item_len;
             let match_begin = (x >> 32) as u32 % item_len;
             let match_end = (match_begin + 1 + ((x >> 40) as u32 % 8)).min(item_len);
-            let match_min_end = match_begin + 1 + ((x >> 48) as u32 % (match_end - match_begin).max(1));
+            let match_min_end =
+                match_begin + 1 + ((x >> 48) as u32 % (match_end - match_begin).max(1));
             out.push(ScoredItem {
                 score,
                 match_begin,

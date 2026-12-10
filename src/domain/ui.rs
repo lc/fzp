@@ -220,7 +220,11 @@ impl BorderStyle {
     pub fn has_top(self) -> bool {
         !matches!(
             self,
-            BorderStyle::None | BorderStyle::Vertical | BorderStyle::Bottom | BorderStyle::Left | BorderStyle::Right
+            BorderStyle::None
+                | BorderStyle::Vertical
+                | BorderStyle::Bottom
+                | BorderStyle::Left
+                | BorderStyle::Right
         )
     }
 
@@ -228,7 +232,11 @@ impl BorderStyle {
     pub fn has_bottom(self) -> bool {
         !matches!(
             self,
-            BorderStyle::None | BorderStyle::Vertical | BorderStyle::Top | BorderStyle::Left | BorderStyle::Right
+            BorderStyle::None
+                | BorderStyle::Vertical
+                | BorderStyle::Top
+                | BorderStyle::Left
+                | BorderStyle::Right
         )
     }
 
@@ -236,7 +244,11 @@ impl BorderStyle {
     pub fn has_left(self) -> bool {
         !matches!(
             self,
-            BorderStyle::None | BorderStyle::Horizontal | BorderStyle::Top | BorderStyle::Bottom | BorderStyle::Right
+            BorderStyle::None
+                | BorderStyle::Horizontal
+                | BorderStyle::Top
+                | BorderStyle::Bottom
+                | BorderStyle::Right
         )
     }
 
@@ -244,12 +256,25 @@ impl BorderStyle {
     pub fn has_right(self) -> bool {
         !matches!(
             self,
-            BorderStyle::None | BorderStyle::Horizontal | BorderStyle::Top | BorderStyle::Bottom | BorderStyle::Left
+            BorderStyle::None
+                | BorderStyle::Horizontal
+                | BorderStyle::Top
+                | BorderStyle::Bottom
+                | BorderStyle::Left
         )
     }
 
     /// Returns `(tl, tr, bl, br, h, v)` box-drawing strings.
-    pub fn glyphs(self) -> (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str) {
+    pub fn glyphs(
+        self,
+    ) -> (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    ) {
         match self {
             BorderStyle::Rounded => ("╭", "╮", "╰", "╯", "─", "│"),
             BorderStyle::Sharp

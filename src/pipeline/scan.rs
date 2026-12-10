@@ -518,7 +518,11 @@ where
     if threads == 1 {
         let mut out = Vec::with_capacity(spans.len().min(4096));
         score_slice(spans, &mut out);
-        return if out.is_empty() { Vec::new() } else { vec![out] };
+        return if out.is_empty() {
+            Vec::new()
+        } else {
+            vec![out]
+        };
     }
 
     let chunk_size = spans.len().div_ceil(threads);

@@ -8,9 +8,14 @@ use crate::ports::ScreenMode;
 pub(super) enum AdaptiveTransition {
     None,
     /// Clear 1-based rows in the inclusive range `start_row..=end_row`.
-    ShrinkClear { start_row: u16, end_row: u16 },
+    ShrinkClear {
+        start_row: u16,
+        end_row: u16,
+    },
     /// Scroll the terminal upward by emitting `scroll_lines` newlines from the bottom row.
-    GrowScroll { scroll_lines: u16 },
+    GrowScroll {
+        scroll_lines: u16,
+    },
 }
 
 /// Pure geometry plan computed before mutating terminal state on raw-mode entry.
@@ -107,9 +112,7 @@ impl InlineGeometry {
                     upper
                 };
                 let fallback_row = cap.saturating_sub(alloc_rows) + 1;
-                let cur_row = cursor_row
-                    .map(|r| r.clamp(1, cap))
-                    .unwrap_or(fallback_row);
+                let cur_row = cursor_row.map(|r| r.clamp(1, cap)).unwrap_or(fallback_row);
                 let avail = cap.saturating_sub(cur_row) + 1;
                 if avail < alloc_rows {
                     EnterPlan {

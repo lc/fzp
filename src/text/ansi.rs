@@ -170,9 +170,7 @@ impl SgrState {
             38 | 48 => {
                 let is_fg = head == 38;
                 let color = match parts.next().map(parse_sgr_num) {
-                    Some(5) => parts
-                        .next()
-                        .map(|p| AnsiColor::Indexed256(parse_sgr_u8(p))),
+                    Some(5) => parts.next().map(|p| AnsiColor::Indexed256(parse_sgr_u8(p))),
                     Some(2) => {
                         let p0 = parts.next();
                         let p1 = parts.next();
@@ -366,11 +364,7 @@ fn parse_escape_seq(bytes: &[u8]) -> (usize, EscKind) {
                     && bytes[2..params_end]
                         .iter()
                         .all(|&b| (b'0'..=b';').contains(&b));
-                let kind = if is_sgr {
-                    EscKind::Sgr
-                } else {
-                    EscKind::Other
-                };
+                let kind = if is_sgr { EscKind::Sgr } else { EscKind::Other };
                 (i, kind)
             } else {
                 // Truncated or malformed CSI: stop before any non-CSI byte (such as another ESC).
@@ -477,13 +471,7 @@ pub fn strip_ansi_into<'a>(input: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8
 }
 
 /// Applies an SGR sequence `seq` to `state` and emits it immediately when outside a highlight span.
-fn apply_sgr(
-    seq: &[u8],
-    state: &mut SgrState,
-    buf: &mut Vec<u8>,
-    in_hl: bool,
-    is_cur: bool,
-) {
+fn apply_sgr(seq: &[u8], state: &mut SgrState, buf: &mut Vec<u8>, in_hl: bool, is_cur: bool) {
     let effect = state.apply_seq(seq);
     if in_hl {
         return;
@@ -565,13 +553,7 @@ pub fn write_ansi_highlighted_line(
             }
             let (consumed, kind) = parse_escape_seq(&raw_ansi[i..]);
             if !no_color && kind == EscKind::Sgr {
-                apply_sgr(
-                    &raw_ansi[i..i + consumed],
-                    &mut state,
-                    buf,
-                    in_hl,
-                    is_cur,
-                );
+                apply_sgr(&raw_ansi[i..i + consumed], &mut state, buf, in_hl, is_cur);
             }
             i += consumed;
             continue;
@@ -594,9 +576,7 @@ pub fn write_ansi_highlighted_line(
                 return col;
             }
 
-            while pos_ptr < stripped_positions.len()
-                && stripped_positions[pos_ptr] < stripped_off
-            {
+            while pos_ptr < stripped_positions.len() && stripped_positions[pos_ptr] < stripped_off {
                 pos_ptr += 1;
             }
             let is_match =

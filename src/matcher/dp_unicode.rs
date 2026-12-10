@@ -57,7 +57,11 @@ fn prepare_unicode_scratch(
     scheme: ScoreScheme,
     scratch: &mut MatcherScratch,
 ) {
-    decode_utf8_lossy_into(text, &mut scratch.text_chars, &mut scratch.text_byte_offsets);
+    decode_utf8_lossy_into(
+        text,
+        &mut scratch.text_chars,
+        &mut scratch.text_byte_offsets,
+    );
     let n = scratch.text_chars.len();
     scratch.norm_chars.clear();
     scratch.norm_chars.reserve(n);
@@ -87,12 +91,7 @@ fn unicode_char_matches(tc_folded: char, pat_char: char, fold_ascii_pat: bool) -
 }
 
 #[inline]
-fn unicode_slice_matches(
-    norm: &[char],
-    pat: &[char],
-    start: usize,
-    fold_ascii_pat: bool,
-) -> bool {
+fn unicode_slice_matches(norm: &[char], pat: &[char], start: usize, fold_ascii_pat: bool) -> bool {
     if !fold_ascii_pat {
         return norm[start..start + pat.len()] == *pat;
     }
@@ -140,14 +139,9 @@ pub(super) fn match_term_unicode(
     }
 
     match term.kind {
-        TermKind::Fuzzy => fuzzy_match_v2_unicode(
-            pat,
-            scheme,
-            forward,
-            fold_ascii_pat,
-            scratch,
-            out_positions,
-        ),
+        TermKind::Fuzzy => {
+            fuzzy_match_v2_unicode(pat, scheme, forward, fold_ascii_pat, scratch, out_positions)
+        }
         TermKind::Exact => {
             exact_match_unicode(pat, forward, fold_ascii_pat, scratch, out_positions)
         }
@@ -161,9 +155,7 @@ pub(super) fn match_term_unicode(
         ),
         TermKind::Prefix => prefix_match_unicode(pat, fold_ascii_pat, scratch, out_positions),
         TermKind::Suffix => suffix_match_unicode(pat, fold_ascii_pat, scratch, out_positions),
-        TermKind::Equal => {
-            equal_match_unicode(pat, scheme, fold_ascii_pat, scratch, out_positions)
-        }
+        TermKind::Equal => equal_match_unicode(pat, scheme, fold_ascii_pat, scratch, out_positions),
     }
 }
 
@@ -280,8 +272,7 @@ fn fuzzy_match_v2_unicode(
     }
 
     let use_i16 = m <= I16_SAFE_PATTERN_LEN;
-    let can_matrix_trace =
-        out_positions.is_some() && m.saturating_mul(w) <= MAX_TRACE_MATRIX_CELLS;
+    let can_matrix_trace = out_positions.is_some() && m.saturating_mul(w) <= MAX_TRACE_MATRIX_CELLS;
 
     if let Some(pos_vec) = out_positions {
         if can_matrix_trace {

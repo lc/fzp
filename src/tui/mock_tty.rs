@@ -157,7 +157,10 @@ mod tests {
 
         // Shrinking 60 -> 16 clamps effective_rows down to 8 rows and keeps origin in bounds.
         let ev2 = tty.poll_event(0).unwrap();
-        assert_eq!(ev2, Some(TermEvent::Resize(TermSize { cols: 80, rows: 16 })));
+        assert_eq!(
+            ev2,
+            Some(TermEvent::Resize(TermSize { cols: 80, rows: 16 }))
+        );
         assert_eq!(tty.effective_rows(), 8);
         assert!(tty.inline_origin_row() + tty.effective_rows() - 1 <= 16);
     }
@@ -193,11 +196,8 @@ mod tests {
 
     #[test]
     fn non_adaptive_percent_resize_and_mode_switch_reset() {
-        let mut tty = MockTerminalBackend::new(
-            80,
-            20,
-            [TermEvent::Resize(TermSize { cols: 80, rows: 60 })],
-        );
+        let mut tty =
+            MockTerminalBackend::new(80, 20, [TermEvent::Resize(TermSize { cols: 80, rows: 60 })]);
         tty.set_screen_mode(ScreenMode::Inline {
             height: HeightSpec::Percent(50),
             min_height: 4,

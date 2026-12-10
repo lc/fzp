@@ -37,7 +37,10 @@ fn select_1_and_exit_0_fire_once_before_raw_mode_and_never_mid_typing() {
             &ui_both,
         )
         .unwrap();
-    assert_eq!(out, InteractiveOutcome::Selected(vec![b"only_item".to_vec()]));
+    assert_eq!(
+        out,
+        InteractiveOutcome::Selected(vec![b"only_item".to_vec()])
+    );
     assert_eq!(tty.enter_raw_calls, 0);
 
     // Empty corpus exits with NoMatch before entering raw mode.
@@ -73,7 +76,10 @@ fn select_1_and_exit_0_fire_once_before_raw_mode_and_never_mid_typing() {
         )
         .unwrap();
     assert_eq!(tty_multi.enter_raw_calls, 1);
-    assert_eq!(out_multi, InteractiveOutcome::Selected(vec![b"beta".to_vec()]));
+    assert_eq!(
+        out_multi,
+        InteractiveOutcome::Selected(vec![b"beta".to_vec()])
+    );
 
     // A start binding disables pre-raw-mode auto-exit.
     let mut ui_with_start = ui_both.clone();
@@ -326,7 +332,12 @@ fn equivalent_refinement_rescores_when_plan_differs_and_skips_when_plan_identica
         cancel: Arc::new(AtomicBool::new(false)),
     };
     let initial_plan = compiler.compile("a", &search_cfg);
-    let mut state = SessionState::new(input, initial_plan, TermSize { cols: 80, rows: 24 }, &ui_cfg);
+    let mut state = SessionState::new(
+        input,
+        initial_plan,
+        TermSize { cols: 80, rows: 24 },
+        &ui_cfg,
+    );
     let mut cache_hits = 0usize;
     recompute_matches(&mut state, &compiler, &evaluator, &ctx, &mut cache_hits);
     let score_single = state.matches[0].score;
@@ -367,8 +378,7 @@ fn raii_cleanup_runs_on_poll_error_and_become_unlinks_temp_files_first() {
     };
     let (_tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut tty_err =
-        ScriptedBackend::from_steps(80, 20, [Err(io::Error::other("poll failure"))]);
+    let mut tty_err = ScriptedBackend::from_steps(80, 20, [Err(io::Error::other("poll failure"))]);
     let err = ctrl
         .run_streaming(
             &mut tty_err,

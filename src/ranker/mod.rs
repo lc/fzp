@@ -63,9 +63,7 @@ pub fn compare_tiebreaks_only(
     for &criterion in tiebreaks {
         let ord = match criterion {
             TiebreakCriterion::Length => a.sort_len.cmp(&b.sort_len),
-            TiebreakCriterion::Pathname => {
-                pathname_tiebreak_key(a).cmp(&pathname_tiebreak_key(b))
-            }
+            TiebreakCriterion::Pathname => pathname_tiebreak_key(a).cmp(&pathname_tiebreak_key(b)),
             TiebreakCriterion::Begin => a.match_min_end.cmp(&b.match_min_end),
             // Exact `fzf --tiebreak=end`: prefer higher `match_end / (sort_len - match_end + 1)`,
             // computed via overflow-free `u64` cross-multiplication.
@@ -188,7 +186,11 @@ mod tests {
         assert_eq!(pathname_tiebreak_key(&expanded_base_2), 2);
         assert_eq!(pathname_tiebreak_key(&short_base_1), 1);
         assert_eq!(
-            compare_scored_items(&short_base_1, &expanded_base_2, &[TiebreakCriterion::Pathname]),
+            compare_scored_items(
+                &short_base_1,
+                &expanded_base_2,
+                &[TiebreakCriterion::Pathname]
+            ),
             Ordering::Less
         );
 
@@ -206,7 +208,11 @@ mod tests {
         let smaller_min_end = mk(50, 2, 5, 15, 15, 0, 1);
         let larger_min_end = mk(50, 0, 6, 13, 15, 0, 0);
         assert_eq!(
-            compare_scored_items(&smaller_min_end, &larger_min_end, &[TiebreakCriterion::Begin]),
+            compare_scored_items(
+                &smaller_min_end,
+                &larger_min_end,
+                &[TiebreakCriterion::Begin]
+            ),
             Ordering::Less
         );
     }

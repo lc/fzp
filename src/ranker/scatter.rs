@@ -587,7 +587,10 @@ fn exclusive_prefix_sums_1d(counts: &[usize], expected_total: usize) -> Vec<usiz
         *slot = acc;
         acc += c;
     }
-    assert_eq!(acc, expected_total, "1D counting scatter prefix sum mismatch");
+    assert_eq!(
+        acc, expected_total,
+        "1D counting scatter prefix sum mismatch"
+    );
     wp
 }
 

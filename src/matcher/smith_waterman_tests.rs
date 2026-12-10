@@ -138,11 +138,21 @@ fn edge_cases_zero_panics_and_no_overflow() {
     let huge_line = format!("_{}_", "a".repeat(2005));
     let plan_huge = FzfQueryCompiler.compile(&huge_pat, &cfg);
     let res_huge = FzfV2Evaluator
-        .eval_plan(&plan_huge, huge_line.as_bytes(), ScoreScheme::Default, &mut scratch)
+        .eval_plan(
+            &plan_huge,
+            huge_line.as_bytes(),
+            ScoreScheme::Default,
+            &mut scratch,
+        )
         .expect("huge pattern should match without overflow");
     assert!(res_huge.score > i16::MAX as i32);
     let tr_huge = FzfV2Evaluator
-        .eval_plan_trace(&plan_huge, huge_line.as_bytes(), ScoreScheme::Default, &mut scratch)
+        .eval_plan_trace(
+            &plan_huge,
+            huge_line.as_bytes(),
+            ScoreScheme::Default,
+            &mut scratch,
+        )
         .expect("huge pattern trace should not overflow");
     assert_eq!(tr_huge.score, res_huge.score);
     assert_eq!(tr_huge.positions.len(), 2000);
@@ -175,7 +185,12 @@ fn edge_cases_zero_panics_and_no_overflow() {
     };
     let plan_lit = FzfQueryCompiler.compile("cafe", &cfg_lit);
     assert!(FzfV2Evaluator
-        .eval_plan(&plan_lit, "café".as_bytes(), ScoreScheme::Default, &mut scratch)
+        .eval_plan(
+            &plan_lit,
+            "café".as_bytes(),
+            ScoreScheme::Default,
+            &mut scratch
+        )
         .is_none());
 }
 
@@ -191,7 +206,11 @@ fn compute_pathname_len_cases() {
 #[test]
 fn neon_bonus_precomp_matches_scalar_across_all_three_schemes() {
     let sample = b"  src/matcher:smith_waterman;FzfV2|Evaluator,123_abc/XYZ\t09_test.rs  ";
-    for scheme in [ScoreScheme::Default, ScoreScheme::Path, ScoreScheme::History] {
+    for scheme in [
+        ScoreScheme::Default,
+        ScoreScheme::Path,
+        ScoreScheme::History,
+    ] {
         let cls_tbl = ascii_class_table(scheme);
         let b_lut = bonus_lut(scheme);
         for sidx in 0..sample.len() {
@@ -266,7 +285,11 @@ fn multiclause_two_phase_matches_trace_across_all_schemes() {
     let mut sc2 = MatcherScratch::with_capacity(256);
     let mut sc3 = MatcherScratch::with_capacity(256);
 
-    for scheme in [ScoreScheme::Default, ScoreScheme::Path, ScoreScheme::History] {
+    for scheme in [
+        ScoreScheme::Default,
+        ScoreScheme::Path,
+        ScoreScheme::History,
+    ] {
         let cfg = SearchConfig {
             scheme,
             ..SearchConfig::default()
@@ -306,12 +329,30 @@ fn multiclause_two_phase_matches_trace_across_all_schemes() {
 #[test]
 fn vertical_tab_whitespace_anchored_matching_ascii_and_unicode() {
     for text in ["\x0ba", "\x0ba\x0b", "\x0bá", "\x0bá\x0b"] {
-        assert!(eval("^a", text, ScoreScheme::Default).is_some(), "^a on {text:?}");
-        assert!(eval("a$", text, ScoreScheme::Default).is_some(), "a$ on {text:?}");
-        assert!(eval("^a$", text, ScoreScheme::Default).is_some(), "^a$ on {text:?}");
-        assert!(eval("!^a", text, ScoreScheme::Default).is_none(), "!^a on {text:?}");
-        assert!(eval("!a$", text, ScoreScheme::Default).is_none(), "!a$ on {text:?}");
-        assert!(eval("!^a$", text, ScoreScheme::Default).is_none(), "!^a$ on {text:?}");
+        assert!(
+            eval("^a", text, ScoreScheme::Default).is_some(),
+            "^a on {text:?}"
+        );
+        assert!(
+            eval("a$", text, ScoreScheme::Default).is_some(),
+            "a$ on {text:?}"
+        );
+        assert!(
+            eval("^a$", text, ScoreScheme::Default).is_some(),
+            "^a$ on {text:?}"
+        );
+        assert!(
+            eval("!^a", text, ScoreScheme::Default).is_none(),
+            "!^a on {text:?}"
+        );
+        assert!(
+            eval("!a$", text, ScoreScheme::Default).is_none(),
+            "!a$ on {text:?}"
+        );
+        assert!(
+            eval("!^a$", text, ScoreScheme::Default).is_none(),
+            "!^a$ on {text:?}"
+        );
     }
     assert!(eval("^a", "\x0baé", ScoreScheme::Default).is_some());
     assert!(eval("a$", "éa\x0b", ScoreScheme::Default).is_some());
@@ -377,7 +418,11 @@ fn exact_match_direction_and_naive_scoring_parity() {
 
 #[test]
 fn equal_match_constant_scoring_parity() {
-    for scheme in [ScoreScheme::Default, ScoreScheme::Path, ScoreScheme::History] {
+    for scheme in [
+        ScoreScheme::Default,
+        ScoreScheme::Path,
+        ScoreScheme::History,
+    ] {
         let dot = eval("^.bc$ | ^abc$", ".bc", scheme).unwrap();
         let alpha = eval("^.bc$ | ^abc$", "abc", scheme).unwrap();
         let expected = match scheme {
@@ -441,12 +486,24 @@ fn exact_boundary_matching_direction_and_fzf_scores() {
     ];
 
     for text in should_match {
-        assert!(eval("'foo'", text, ScoreScheme::Default).is_some(), "'foo' on {text:?}");
-        assert!(eval("!'foo'", text, ScoreScheme::Default).is_none(), "!'foo' on {text:?}");
+        assert!(
+            eval("'foo'", text, ScoreScheme::Default).is_some(),
+            "'foo' on {text:?}"
+        );
+        assert!(
+            eval("!'foo'", text, ScoreScheme::Default).is_none(),
+            "!'foo' on {text:?}"
+        );
     }
     for text in should_reject {
-        assert!(eval("'foo'", text, ScoreScheme::Default).is_none(), "'foo' on {text:?}");
-        assert!(eval("!'foo'", text, ScoreScheme::Default).is_some(), "!'foo' on {text:?}");
+        assert!(
+            eval("'foo'", text, ScoreScheme::Default).is_none(),
+            "'foo' on {text:?}"
+        );
+        assert!(
+            eval("!'foo'", text, ScoreScheme::Default).is_some(),
+            "!'foo' on {text:?}"
+        );
     }
 
     // Direction parity on ASCII and Unicode.
@@ -462,11 +519,26 @@ fn exact_boundary_matching_direction_and_fzf_scores() {
 
     // Verified exact `fzf 0.70.0` `ExactMatchBoundary` scores across schemes.
     assert_eq!(eval("'ab'", "ab", ScoreScheme::Default).unwrap().score, 72);
-    assert_eq!(eval("'ab'", "x/ab", ScoreScheme::Default).unwrap().score, 71);
-    assert_eq!(eval("'ab'", "x!ab", ScoreScheme::Default).unwrap().score, 70);
-    assert_eq!(eval("'ab'", "ab_x", ScoreScheme::Default).unwrap().score, 69);
-    assert_eq!(eval("'ab'", "x_ab", ScoreScheme::Default).unwrap().score, 68);
-    assert_eq!(eval("'ab'", "x_ab_x", ScoreScheme::Default).unwrap().score, 67);
+    assert_eq!(
+        eval("'ab'", "x/ab", ScoreScheme::Default).unwrap().score,
+        71
+    );
+    assert_eq!(
+        eval("'ab'", "x!ab", ScoreScheme::Default).unwrap().score,
+        70
+    );
+    assert_eq!(
+        eval("'ab'", "ab_x", ScoreScheme::Default).unwrap().score,
+        69
+    );
+    assert_eq!(
+        eval("'ab'", "x_ab", ScoreScheme::Default).unwrap().score,
+        68
+    );
+    assert_eq!(
+        eval("'ab'", "x_ab_x", ScoreScheme::Default).unwrap().score,
+        67
+    );
 
     assert_eq!(eval("'ab'", "x/ab", ScoreScheme::Path).unwrap().score, 65);
     assert_eq!(eval("'ab'", "ab", ScoreScheme::Path).unwrap().score, 64);
@@ -475,9 +547,18 @@ fn exact_boundary_matching_direction_and_fzf_scores() {
     assert_eq!(eval("'ab'", "x_ab_x", ScoreScheme::Path).unwrap().score, 61);
 
     assert_eq!(eval("'ab'", "ab", ScoreScheme::History).unwrap().score, 64);
-    assert_eq!(eval("'ab'", "ab_x", ScoreScheme::History).unwrap().score, 63);
-    assert_eq!(eval("'ab'", "x_ab", ScoreScheme::History).unwrap().score, 62);
-    assert_eq!(eval("'ab'", "x_ab_x", ScoreScheme::History).unwrap().score, 61);
+    assert_eq!(
+        eval("'ab'", "ab_x", ScoreScheme::History).unwrap().score,
+        63
+    );
+    assert_eq!(
+        eval("'ab'", "x_ab", ScoreScheme::History).unwrap().score,
+        62
+    );
+    assert_eq!(
+        eval("'ab'", "x_ab_x", ScoreScheme::History).unwrap().score,
+        61
+    );
 }
 
 #[test]

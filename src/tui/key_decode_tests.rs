@@ -47,9 +47,7 @@ fn decode_ctrl_a_through_z_and_specials() {
         ]
     );
     assert_eq!(
-        decode_all(&[
-            0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a
-        ]),
+        decode_all(&[0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a]),
         vec![
             KeyCode::CtrlN,
             KeyCode::CtrlO,
@@ -262,7 +260,10 @@ fn decode_alt_modified_sequences_and_double_esc_arrows() {
     // Alt + multi-byte UTF-8 (2-, 3-, and 4-byte scalars, plus split across follow-up).
     assert_eq!(decode_all("\x1bé".as_bytes()), vec![KeyCode::AltChar('é')]);
     assert_eq!(decode_all("\x1b€".as_bytes()), vec![KeyCode::AltChar('€')]);
-    assert_eq!(decode_all("\x1b😀".as_bytes()), vec![KeyCode::AltChar('😀')]);
+    assert_eq!(
+        decode_all("\x1b😀".as_bytes()),
+        vec![KeyCode::AltChar('😀')]
+    );
     let mut split_alt_utf8 = b"\x1b\xc3".to_vec();
     let key = decode_pending_bytes(&mut split_alt_utf8, |pending| {
         assert_eq!(pending, b"\x1b\xc3");
@@ -281,7 +282,10 @@ fn decode_alt_modified_sequences_and_double_esc_arrows() {
         decode_all(b"\x1b\x1b[C\x1b\x1b[Dx"),
         vec![KeyCode::Char('x')]
     );
-    assert_eq!(decode_all(b"\x1b\x1bOA\x1b\x1bOB"), vec![KeyCode::AltUp, KeyCode::AltDown]);
+    assert_eq!(
+        decode_all(b"\x1b\x1bOA\x1b\x1bOB"),
+        vec![KeyCode::AltUp, KeyCode::AltDown]
+    );
 
     // Split legacy double-ESC Up arrow arriving in two parts.
     let mut split_double = b"\x1b\x1b".to_vec();
@@ -308,18 +312,12 @@ fn invalid_utf8_discards_only_ill_formed_prefix_and_preserves_ascii() {
         decode_all(b"\xc0abc"),
         vec![KeyCode::Char('a'), KeyCode::Char('b'), KeyCode::Char('c')]
     );
-    assert_eq!(
-        decode_all(b"\xc1\x81z"),
-        vec![KeyCode::Char('z')]
-    );
+    assert_eq!(decode_all(b"\xc1\x81z"), vec![KeyCode::Char('z')]);
     assert_eq!(
         decode_all(b"\xed\xa0\x80ok"),
         vec![KeyCode::Char('o'), KeyCode::Char('k')]
     );
-    assert_eq!(
-        decode_all(b"\xf0\x9f\x98!"),
-        vec![KeyCode::Char('!')]
-    );
+    assert_eq!(decode_all(b"\xf0\x9f\x98!"), vec![KeyCode::Char('!')]);
     assert_eq!(
         decode_all(b"\xffabc"),
         vec![KeyCode::Char('a'), KeyCode::Char('b'), KeyCode::Char('c')]
@@ -328,10 +326,7 @@ fn invalid_utf8_discards_only_ill_formed_prefix_and_preserves_ascii() {
         decode_all(b"\x80\xbfabc"),
         vec![KeyCode::Char('a'), KeyCode::Char('b'), KeyCode::Char('c')]
     );
-    assert_eq!(
-        decode_all(b"\xf4\x90\x80\x80z"),
-        vec![KeyCode::Char('z')]
-    );
+    assert_eq!(decode_all(b"\xf4\x90\x80\x80z"), vec![KeyCode::Char('z')]);
     assert_eq!(
         decode_all(b"\x1b\xf5ab"),
         vec![KeyCode::Char('a'), KeyCode::Char('b')]

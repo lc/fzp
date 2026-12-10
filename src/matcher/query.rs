@@ -181,7 +181,10 @@ pub const fn is_ultra_rare_byte(b: u8, case_sensitive: bool) -> bool {
 fn clause_smith_key(clause: &OrClause) -> (u8, u16, u16) {
     if clause.terms.len() != 1 {
         let all_anchored = clause.terms.iter().all(|t| {
-            matches!(t.kind, TermKind::Prefix | TermKind::Suffix | TermKind::Equal)
+            matches!(
+                t.kind,
+                TermKind::Prefix | TermKind::Suffix | TermKind::Equal
+            )
         });
         let tier = if all_anchored { 2 } else { 7 };
         return (tier, clause.terms.len().min(u16::MAX as usize) as u16, 0);
@@ -570,11 +573,7 @@ fn pos_term_implies(a: &Term, b: &Term, literal: bool) -> bool {
 }
 
 #[inline]
-fn chars_imply_slice(
-    a: &[char],
-    b: &[char],
-    char_imp: impl Fn(char, char) -> bool,
-) -> bool {
+fn chars_imply_slice(a: &[char], b: &[char], char_imp: impl Fn(char, char) -> bool) -> bool {
     a.len() == b.len() && a.iter().zip(b.iter()).all(|(&ca, &cb)| char_imp(ca, cb))
 }
 
@@ -608,9 +607,11 @@ fn is_char_subslice(
     if needle.len() > haystack.len() {
         return false;
     }
-    haystack
-        .windows(needle.len())
-        .any(|w| w.iter().zip(needle.iter()).all(|(&ca, &cb)| char_imp(ca, cb)))
+    haystack.windows(needle.len()).any(|w| {
+        w.iter()
+            .zip(needle.iter())
+            .all(|(&ca, &cb)| char_imp(ca, cb))
+    })
 }
 
 #[cfg(test)]

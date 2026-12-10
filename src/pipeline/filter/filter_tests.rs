@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
-use crate::domain::{
-    DirEntryKind, FieldTransform, SearchConfig, TiebreakCriterion, WalkerConfig,
-};
+use crate::domain::{DirEntryKind, FieldTransform, SearchConfig, TiebreakCriterion, WalkerConfig};
 use crate::ingest::{CorpusArena, VecSink};
 use crate::matcher::{AutomatonPrefixPruner, FzfQueryCompiler, FzfV2Evaluator};
 use crate::ports::{DirBatchStatus, DirHandle, OsDirReader, StatInfo};
@@ -245,7 +243,11 @@ fn multi_term_begin_and_end_tiebreaks_use_min_end_and_max_end() {
 
     // Multi-term `'foo 'bar`: `foo xxxxx bar` (min_end 3) beats `x foo bar xxxx` (min_end 5).
     assert_eq!(
-        filter_lines(&["x foo bar xxxx", "foo xxxxx bar"], "'foo 'bar", &begin_cfg),
+        filter_lines(
+            &["x foo bar xxxx", "foo xxxxx bar"],
+            "'foo 'bar",
+            &begin_cfg
+        ),
         vec!["foo xxxxx bar", "x foo bar xxxx"]
     );
 

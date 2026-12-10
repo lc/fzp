@@ -1,8 +1,6 @@
 //! Terminal rectangle layout calculation and box-border drawing for TUI frames.
 
-use crate::domain::{
-    BorderStyle, InteractiveConfig, PreviewPosition, PreviewWindowSpec, TermSize,
-};
+use crate::domain::{BorderStyle, InteractiveConfig, PreviewPosition, PreviewWindowSpec, TermSize};
 use crate::text::ansi::str_display_width;
 
 use super::move_to;
@@ -100,8 +98,8 @@ pub(super) fn compute_layout(
         return FrameLayout::list_only(outer, inner, draw_outer_border);
     };
 
-    let explicit_zero = spec.size_fixed == Some(0)
-        || (spec.size_fixed.is_none() && spec.size_percent == 0);
+    let explicit_zero =
+        spec.size_fixed == Some(0) || (spec.size_fixed.is_none() && spec.size_percent == 0);
     if explicit_zero {
         return FrameLayout::list_only(outer, inner, draw_outer_border);
     }

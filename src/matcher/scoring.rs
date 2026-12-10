@@ -37,12 +37,7 @@ const fn build_ascii_class_table(scheme: ScoreScheme) -> [u8; 128] {
     table
 }
 
-const fn compute_bonus_for_pair(
-    prev: u8,
-    curr: u8,
-    bonus_white: i16,
-    bonus_delim: i16,
-) -> i16 {
+const fn compute_bonus_for_pair(prev: u8, curr: u8, bonus_white: i16, bonus_delim: i16) -> i16 {
     if curr > CharClass::NonWord as u8 {
         if prev == CharClass::White as u8 {
             return bonus_white;
@@ -165,8 +160,8 @@ pub(super) const fn bonus_boundary_white(scheme: ScoreScheme) -> i16 {
 pub(super) const fn max_possible_bonus(scheme: ScoreScheme) -> i16 {
     match scheme {
         ScoreScheme::Default => BONUS_BOUNDARY_WHITE_DEFAULT, // 10
-        ScoreScheme::Path => BONUS_BOUNDARY_DELIM_DEFAULT,      // 9
-        ScoreScheme::History => BONUS_BOUNDARY,                 // 8
+        ScoreScheme::Path => BONUS_BOUNDARY_DELIM_DEFAULT,    // 9
+        ScoreScheme::History => BONUS_BOUNDARY,               // 8
     }
 }
 

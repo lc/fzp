@@ -105,18 +105,12 @@ fn expand_template_temp_files_raii_cleanup() {
         created_paths = expanded.temp_files().to_vec();
 
         // Each path must exist on disk with exact newline-terminated content and be quoted.
-        assert_eq!(
-            std::fs::read(&created_paths[0]).unwrap(),
-            b"alpha:1\n"
-        );
+        assert_eq!(std::fs::read(&created_paths[0]).unwrap(), b"alpha:1\n");
         assert_eq!(
             std::fs::read(&created_paths[1]).unwrap(),
             b"alpha:1\nbeta:2\n"
         );
-        assert_eq!(
-            std::fs::read(&created_paths[2]).unwrap(),
-            b"alpha\nbeta\n"
-        );
+        assert_eq!(std::fs::read(&created_paths[2]).unwrap(), b"alpha\nbeta\n");
         for p in &created_paths {
             let quoted = shell_quote_posix(p.to_string_lossy().as_bytes());
             assert!(expanded.command.contains(&quoted));
@@ -197,12 +191,21 @@ fn expand_template_query_fields_use_whitespace_and_s_ranges_preserve_trailing_sp
         delimiter: &ws,
         ansi: false,
     };
-    assert_eq!(expand_template("{s..}", &ctx_ws).command, "'alpha   beta  '");
+    assert_eq!(
+        expand_template("{s..}", &ctx_ws).command,
+        "'alpha   beta  '"
+    );
     assert_eq!(expand_template("{s1}", &ctx_ws).command, "'alpha   '");
     assert_eq!(expand_template("{s2}", &ctx_ws).command, "'beta  '");
     assert_eq!(expand_template("{s-1}", &ctx_ws).command, "'beta  '");
-    assert_eq!(expand_template("{s1..2}", &ctx_ws).command, "'alpha   beta  '");
-    assert_eq!(expand_template("{s}", &ctx_ws).command, "'  alpha   beta  '");
+    assert_eq!(
+        expand_template("{s1..2}", &ctx_ws).command,
+        "'alpha   beta  '"
+    );
+    assert_eq!(
+        expand_template("{s}", &ctx_ws).command,
+        "'  alpha   beta  '"
+    );
     assert_eq!(expand_template("{..}", &ctx_ws).command, "'alpha   beta'");
     assert_eq!(expand_template("{1}", &ctx_ws).command, "'alpha'");
     assert_eq!(expand_template("{-1}", &ctx_ws).command, "'beta'");

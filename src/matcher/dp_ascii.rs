@@ -8,8 +8,7 @@ use crate::matcher::simd;
 use crate::ports::MatcherScratch;
 
 use super::dp_ascii_rolling::{
-    dp_ascii_rolling_i16_score_only, dp_ascii_rolling_i16_span_u16,
-    dp_ascii_rolling_i16_span_usize,
+    dp_ascii_rolling_i16_score_only, dp_ascii_rolling_i16_span_u16, dp_ascii_rolling_i16_span_usize,
 };
 use super::dp_core::{run_matrix_dp, run_rolling_dp};
 use super::scoring::{
@@ -259,8 +258,7 @@ pub(super) fn fuzzy_match_v2_ascii(
     fill_backward_and_bonus_ascii(text, pat, cs, sidx, eidx, scheme, scratch);
 
     let use_i16 = m <= I16_SAFE_PATTERN_LEN;
-    let can_matrix_trace =
-        out_positions.is_some() && m.saturating_mul(w) <= MAX_TRACE_MATRIX_CELLS;
+    let can_matrix_trace = out_positions.is_some() && m.saturating_mul(w) <= MAX_TRACE_MATRIX_CELLS;
 
     if let Some(pos_vec) = out_positions {
         if can_matrix_trace {

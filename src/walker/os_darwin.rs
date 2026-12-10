@@ -193,7 +193,12 @@ impl OsDirReader for DarwinDirReader {
                 // SAFETY: `dst` is an exclusively borrowed writable slice of `dst.len()` bytes
                 // and `pos` is a valid aligned `&mut i64` cookie for `__getdirentries64`.
                 unsafe {
-                    __getdirentries64(fd, dst.as_mut_ptr() as *mut c_void, dst.len(), pos as *mut i64)
+                    __getdirentries64(
+                        fd,
+                        dst.as_mut_ptr() as *mut c_void,
+                        dst.len(),
+                        pos as *mut i64,
+                    )
                 }
             },
             on_entry,

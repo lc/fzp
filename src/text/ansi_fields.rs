@@ -24,11 +24,7 @@ fn consume_escape(raw: &[u8], pos: usize, sgr: &mut SgrState) -> usize {
     pos + consumed
 }
 
-fn tokenize_single_byte<F: Fn(u8) -> bool>(
-    raw: &[u8],
-    is_delim: F,
-    tokens: &mut Vec<AnsiToken>,
-) {
+fn tokenize_single_byte<F: Fn(u8) -> bool>(raw: &[u8], is_delim: F, tokens: &mut Vec<AnsiToken>) {
     let n = raw.len();
     let mut pos = 0usize;
     let mut tok_start = 0usize;

@@ -316,7 +316,11 @@ mod tests {
         let items: Vec<&[u8]> = vec![b"012345678"; 10];
         let ptr_before = buf.as_ptr();
         gather_slice_with_prefetch(&items, &|s: &&[u8]| *s, b'\n', &mut buf);
-        assert_eq!(buf.as_ptr(), ptr_before, "unexpected reallocation during gather");
+        assert_eq!(
+            buf.as_ptr(),
+            ptr_before,
+            "unexpected reallocation during gather"
+        );
         assert_eq!(buf.len(), 100);
     }
 
@@ -332,7 +336,13 @@ mod tests {
         let mut sink = VecSink::new();
         emit_ranked_slices(
             &items,
-            |&is_long| if is_long { long.as_slice() } else { short.as_slice() },
+            |&is_long| {
+                if is_long {
+                    long.as_slice()
+                } else {
+                    short.as_slice()
+                }
+            },
             |&is_long| if is_long { long.len() } else { short.len() },
             b'\n',
             4,

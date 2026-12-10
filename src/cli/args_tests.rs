@@ -153,7 +153,8 @@ fn walker_root_equals_multi_roots_replacement_and_env_isolation() {
 
     // `--walker-root` in `FZP_DEFAULT_OPTS` sets roots without setting `explicit_walker_root`,
     // so piped stdin is not hijacked.
-    let from_env = parse_args_with_env(["--walker-root=/env_root", "/env_two"], ["-f", "a"]).unwrap();
+    let from_env =
+        parse_args_with_env(["--walker-root=/env_root", "/env_two"], ["-f", "a"]).unwrap();
     assert!(!from_env.explicit_walker_root);
     assert_eq!(from_env.walker.roots, vec!["/env_root", "/env_two"]);
 
@@ -167,10 +168,7 @@ fn walker_root_equals_multi_roots_replacement_and_env_isolation() {
 #[test]
 fn preview_window_and_expect_overlay_and_accumulate_across_flags() {
     let opts = parse_args_with_env(
-        [
-            "--preview-window=up,40%,wrap",
-            "--expect=return,ctrl-t",
-        ],
+        ["--preview-window=up,40%,wrap", "--expect=return,ctrl-t"],
         [
             "--preview=cat {}",
             "--preview-window=border-sharp:+5",
@@ -197,12 +195,21 @@ fn preview_window_and_expect_overlay_and_accumulate_across_flags() {
 
     // `--no-expect` clears accumulated keys; subsequent `--expect` starts fresh.
     let reset = parse_args(["--expect=return", "--no-expect", "--expect=f2"]).unwrap();
-    assert_eq!(reset.interactive.expect, vec![ExpectKey::new(KeyCode::F(2), "f2")]);
+    assert_eq!(
+        reset.interactive.expect,
+        vec![ExpectKey::new(KeyCode::F(2), "f2")]
+    );
 }
 
 #[test]
 fn min_height_and_walker_validation_reject_malformed_inputs() {
-    assert_eq!(parse_args(["--min-height=10+"]).unwrap().interactive.min_height, 10);
+    assert_eq!(
+        parse_args(["--min-height=10+"])
+            .unwrap()
+            .interactive
+            .min_height,
+        10
+    );
     assert!(parse_args(["--min-height=10+++"]).is_err());
     assert!(parse_args(["--min-height=+"]).is_err());
     assert!(parse_args(["--min-height=0"]).is_err());

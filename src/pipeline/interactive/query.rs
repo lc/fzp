@@ -45,7 +45,11 @@ pub(super) fn index_static_corpus(
                 });
                 seq = seq.saturating_add(1);
             }
-            pos = if end < slab.len() { end + 1 } else { slab.len() };
+            pos = if end < slab.len() {
+                end + 1
+            } else {
+                slab.len()
+            };
         }
     }
 
@@ -304,7 +308,9 @@ pub(super) fn ensure_viewport_ranked(
         .min(state.matches.len());
     if needed_rank > state.ranked_prefix && !state.matches.is_empty() {
         let prev_prefix = state.ranked_prefix;
-        let target_k = needed_rank.saturating_add(list_rows).min(state.matches.len());
+        let target_k = needed_rank
+            .saturating_add(list_rows)
+            .min(state.matches.len());
         state.ranked_prefix = ranker.rank_top_k(
             &mut state.matches,
             target_k,
@@ -339,7 +345,9 @@ pub(super) fn collect_accepted_items(
         return Vec::new();
     }
     ensure_ranked_at(state, state.cursor_pos, ranker, ctx);
-    let raw = state.arena.get_bytes(state.matches[state.cursor_pos].span());
+    let raw = state
+        .arena
+        .get_bytes(state.matches[state.cursor_pos].span());
     vec![format_accepted_item(raw, ctx.search_cfg.ansi)]
 }
 

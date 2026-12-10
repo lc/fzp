@@ -148,7 +148,11 @@ pub fn render_frame(
         return;
     }
 
-    let spinner = if view.stream_done { "" } else { " [walking...]" };
+    let spinner = if view.stream_done {
+        ""
+    } else {
+        " [walking...]"
+    };
     let info_line = if view.ui_cfg.multi && !view.selected.is_empty() {
         format!(
             "  {}/{} ({}){}",
@@ -227,9 +231,7 @@ pub fn render_frame(
         let row_y = list_start_row + r;
         let mi = match view.ui_cfg.layout {
             LayoutMode::Reverse => view.scroll_offset.saturating_add(r),
-            LayoutMode::Default => view
-                .scroll_offset
-                .saturating_add(list_rows - 1 - r),
+            LayoutMode::Default => view.scroll_offset.saturating_add(list_rows - 1 - r),
         };
         move_to(buf, row_y, list.x);
         let Some(item) = view.matches.get(mi) else {
@@ -350,10 +352,7 @@ fn render_prompt_row(buf: &mut Vec<u8>, list: Rect, row: usize, view: &RenderVie
     }
 
     let rem = list.w.saturating_sub(prompt_written);
-    let cursor_cell_col: usize = query[..safe_cursor]
-        .chars()
-        .map(rendered_char_width)
-        .sum();
+    let cursor_cell_col: usize = query[..safe_cursor].chars().map(rendered_char_width).sum();
     if rem == 0 {
         return list.x + list.w.saturating_sub(1);
     }

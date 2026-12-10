@@ -301,10 +301,7 @@ where
             }
             "--walker-root" => {
                 i += 1;
-                let val = argv
-                    .get(i)
-                    .ok_or("--walker-root requires a path")?
-                    .clone();
+                let val = argv.get(i).ok_or("--walker-root requires a path")?.clone();
                 apply_walker_roots(opts, val, &argv, &mut i, from_env);
             }
             "--walker-skip" => {
@@ -426,11 +423,7 @@ fn extend_expect(target: &mut Vec<ExpectKey>, parsed: Vec<ExpectKey>) {
     }
 }
 
-fn apply_preview_command(
-    opts: &mut CliOptions,
-    pending_window: &PreviewWindowSpec,
-    cmd: &str,
-) {
+fn apply_preview_command(opts: &mut CliOptions, pending_window: &PreviewWindowSpec, cmd: &str) {
     if cmd.is_empty() {
         opts.interactive.preview = None;
     } else if let Some(ref mut spec) = opts.interactive.preview {
@@ -469,9 +462,7 @@ fn parse_header_lines_count(val: &str) -> Result<usize, String> {
 }
 
 fn parse_positive_usize(flag: &str, val: &str) -> Result<usize, String> {
-    let n: usize = val
-        .parse()
-        .map_err(|_| format!("invalid {flag}: {val}"))?;
+    let n: usize = val.parse().map_err(|_| format!("invalid {flag}: {val}"))?;
     if n == 0 {
         return Err(format!("{flag} must be >= 1"));
     }

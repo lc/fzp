@@ -80,10 +80,7 @@ fn ansi_escape_len_reports_sequence_lengths_and_zero_for_plain_bytes() {
     assert_eq!(ansi_escape_len(b""), 0);
     assert_eq!(ansi_escape_len(b"plain"), 0);
     assert_eq!(ansi_escape_len(b"\x1b[1;31mrest"), 7);
-    assert_eq!(
-        ansi_escape_len(b"\x1b]8;;https://example.com\x07link"),
-        25
-    );
+    assert_eq!(ansi_escape_len(b"\x1b]8;;https://example.com\x07link"), 25);
     assert_eq!(ansi_escape_len(b"\x1b]0;title\x1b\\body"), 11);
     assert_eq!(ansi_escape_len(b"\x1b(Brest"), 3);
     assert_eq!(ansi_escape_len(b"\x1bMrest"), 2);
@@ -171,18 +168,12 @@ fn sgr_state_handles_embedded_trailing_resets_default_bg_fg_and_many_truecolor_t
     // `\x1b[49m` inside a highlighted span drops the old background upon highlight exit.
     buf.clear();
     write_ansi_highlighted_line(&mut buf, b"\x1b[31;44ma\x1b[49mb", &[0], 20, false, true);
-    assert_eq!(
-        buf,
-        b"\x1b[31;44m\x1b[1;32ma\x1b[0m\x1b[48;5;236m\x1b[31mb"
-    );
+    assert_eq!(buf, b"\x1b[31;44m\x1b[1;32ma\x1b[0m\x1b[48;5;236m\x1b[31mb");
 
     // `\x1b[39m` clears foreground without disturbing cursor bg.
     buf.clear();
     write_ansi_highlighted_line(&mut buf, b"\x1b[31ma\x1b[39mbc", &[1], 20, false, true);
-    assert_eq!(
-        buf,
-        b"\x1b[31ma\x1b[39m\x1b[1;32mb\x1b[0m\x1b[48;5;236mc"
-    );
+    assert_eq!(buf, b"\x1b[31ma\x1b[39m\x1b[1;32mb\x1b[0m\x1b[48;5;236mc");
 
     // 25 chained truecolor transitions without reset replay only the exact final RGB color.
     let mut long_truecolor = Vec::new();
@@ -248,7 +239,8 @@ fn write_ansi_highlighted_line_clips_columns_sanitizes_controls_and_honors_no_co
 }
 
 #[test]
-fn write_ansi_highlighted_line_returns_exact_display_columns_for_wide_combining_and_straddled_utf8() {
+fn write_ansi_highlighted_line_returns_exact_display_columns_for_wide_combining_and_straddled_utf8()
+{
     let mut buf = Vec::new();
 
     // Two CJK characters occupy 4 cells; max_cols=3 emits only the first (2 cells).

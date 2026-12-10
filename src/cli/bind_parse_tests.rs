@@ -95,7 +95,9 @@ fn bind_spec_parses_chained_actions_nested_parens_and_alt_delims() {
         colon,
         vec![KeyBinding {
             event: BindEvent::Change,
-            actions: vec![BindAction::Reload("rg --line-number {q} || true".to_string())],
+            actions: vec![BindAction::Reload(
+                "rg --line-number {q} || true".to_string()
+            )],
         }]
     );
 
@@ -150,7 +152,10 @@ fn bind_spec_supports_special_keys_delimiters_cancel_clear_multi_and_multiline()
             parsed,
             vec![KeyBinding {
                 event: BindEvent::Key(KeyCode::CtrlX),
-                actions: vec![BindAction::Execute("echo hi".to_string()), BindAction::Abort],
+                actions: vec![
+                    BindAction::Execute("echo hi".to_string()),
+                    BindAction::Abort
+                ],
             }],
             "failed for symmetric delimiter {delim:?}"
         );

@@ -58,13 +58,24 @@ pub fn compare_scored24_path(a: &Scored24, b: &Scored24) -> Ordering {
 }
 
 fn fold_meta16(meta: &mut CoreMeta, slice: &[Scored16]) {
-    meta.fold_slice(slice, |it| it.score, |it| it.sort_len, |it| it.offset, |_| {});
+    meta.fold_slice(
+        slice,
+        |it| it.score,
+        |it| it.sort_len,
+        |it| it.offset,
+        |_| {},
+    );
 }
 
 fn combine_meta16(metas: &[CoreMeta]) -> CoreMeta {
-    combine_partition_metas(metas, CoreMeta::empty(), |m| m.count > 0, |out, m| {
-        out.merge_from(m);
-    })
+    combine_partition_metas(
+        metas,
+        CoreMeta::empty(),
+        |m| m.count > 0,
+        |out, m| {
+            out.merge_from(m);
+        },
+    )
 }
 
 fn sort_bucket_scored16(
@@ -185,9 +196,15 @@ pub fn rank_chunks_scored16(mut chunks: Vec<Vec<Scored16>>, sort: bool) -> Vec<S
         (max_i64 - it.score as i64) as usize
     });
     let is_off_sorted = meta.is_sorted;
-    sort_buckets_lpt(&mut ranked, &counts, threads, Vec::<Scored16>::new, |bucket, sc| {
-        sort_bucket_scored16(bucket, is_off_sorted, sc);
-    });
+    sort_buckets_lpt(
+        &mut ranked,
+        &counts,
+        threads,
+        Vec::<Scored16>::new,
+        |bucket, sc| {
+            sort_bucket_scored16(bucket, is_off_sorted, sc);
+        },
+    );
     ranked
 }
 
@@ -222,16 +239,25 @@ impl Meta24 {
     }
 
     fn combine(metas: &[Self]) -> Self {
-        combine_partition_metas(metas, Self::empty(), |m| m.core.count > 0, |out, m| {
-            out.core.merge_from(&m.core);
-            out.max_non_dir_pk = out.max_non_dir_pk.max(m.max_non_dir_pk);
-        })
+        combine_partition_metas(
+            metas,
+            Self::empty(),
+            |m| m.core.count > 0,
+            |out, m| {
+                out.core.merge_from(&m.core);
+                out.max_non_dir_pk = out.max_non_dir_pk.max(m.max_non_dir_pk);
+            },
+        )
     }
 }
 
 #[inline(always)]
 fn pathname_bucket_24(pk: u32, dir_b: usize) -> usize {
-    if pk == u32::MAX { dir_b } else { pk as usize }
+    if pk == u32::MAX {
+        dir_b
+    } else {
+        pk as usize
+    }
 }
 
 fn sort_bucket_scored24_path(
@@ -343,7 +369,8 @@ pub fn rank_chunks_scored24_path(mut chunks: Vec<Vec<Scored24>>, sort: bool) -> 
     let num_scores = (span as usize) + 1;
     let max_i64 = meta.core.max_score as i64;
     let score_hists = work.score_histograms(total, threads, num_scores, max_i64, |it| it.score);
-    let (dense_map, counts, non_empty, max_bucket) = build_dense_score_map(&score_hists, num_scores);
+    let (dense_map, counts, non_empty, max_bucket) =
+        build_dense_score_map(&score_hists, num_scores);
 
     // Skewed positive scores: 2-pass global parallel radix (`sort_len`, then
     // `(dense_score, pathname_bucket)`); gated on `min_score > 0`.
@@ -374,9 +401,15 @@ pub fn rank_chunks_scored24_path(mut chunks: Vec<Vec<Scored24>>, sort: bool) -> 
         (max_i64 - it.score as i64) as usize
     });
     let is_idx_sorted = meta.core.is_sorted;
-    sort_buckets_lpt(&mut ranked, &counts, threads, Vec::<Scored24>::new, |bucket, sc| {
-        sort_bucket_scored24_path(bucket, is_idx_sorted, sc);
-    });
+    sort_buckets_lpt(
+        &mut ranked,
+        &counts,
+        threads,
+        Vec::<Scored24>::new,
+        |bucket, sc| {
+            sort_bucket_scored24_path(bucket, is_idx_sorted, sc);
+        },
+    );
     ranked
 }
 

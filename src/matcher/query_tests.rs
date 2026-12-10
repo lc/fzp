@@ -11,7 +11,9 @@ fn compile_cfg(q: &str, cfg: &SearchConfig) -> QueryPlan {
 
 #[test]
 fn parses_all_extended_search_constructs() {
-    let p = compile("'exact 'bound' ^pre suf$ ^eq$ !inv !'invf !'invb' !^invp !invs$ !^inve$ ''lit a\\ b");
+    let p = compile(
+        "'exact 'bound' ^pre suf$ ^eq$ !inv !'invf !'invb' !^invp !invs$ !^inve$ ''lit a\\ b",
+    );
     assert_eq!(p.clauses.len(), 13);
 
     let kinds: Vec<(TermKind, bool, &str)> = p
@@ -19,7 +21,11 @@ fn parses_all_extended_search_constructs() {
         .iter()
         .map(|c| {
             let t = &c.terms[0];
-            (t.kind, t.inverse, std::str::from_utf8(&t.raw_pattern).unwrap())
+            (
+                t.kind,
+                t.inverse,
+                std::str::from_utf8(&t.raw_pattern).unwrap(),
+            )
         })
         .collect();
 
@@ -58,7 +64,11 @@ fn parses_exact_boundary_edge_cases_and_exact_mode() {
             .iter()
             .map(|c| {
                 let t = &c.terms[0];
-                (t.kind, t.inverse, std::str::from_utf8(&t.raw_pattern).unwrap())
+                (
+                    t.kind,
+                    t.inverse,
+                    std::str::from_utf8(&t.raw_pattern).unwrap(),
+                )
             })
             .collect();
         assert_eq!(
@@ -181,7 +191,10 @@ fn smart_case_rarest_byte_and_unfolded_pattern_chars() {
     // Asymmetric normalization keeps diacritics on `norm_chars` (only case-folded).
     let p_acc_lo = compile("café");
     assert!(!p_acc_lo.clauses[0].terms[0].case_sensitive);
-    assert_eq!(p_acc_lo.clauses[0].terms[0].norm_chars, vec!['c', 'a', 'f', 'é']);
+    assert_eq!(
+        p_acc_lo.clauses[0].terms[0].norm_chars,
+        vec!['c', 'a', 'f', 'é']
+    );
 
     let p_acc_hi = compile("Á");
     assert!(p_acc_hi.clauses[0].terms[0].case_sensitive);
@@ -221,7 +234,10 @@ fn smith_rule_conjunctive_eval_order_and_or_preservation() {
     assert_eq!(p3.clauses[1].terms[0].raw_pattern, b".py");
     assert_eq!(p3.clauses[1].terms[1].raw_pattern, b".rs");
 
-    let q20 = (0..20).map(|i| format!("t{i}")).collect::<Vec<_>>().join(" ");
+    let q20 = (0..20)
+        .map(|i| format!("t{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
     let p20 = compile(&q20);
     let ov = compute_conjunctive_eval_order_vec(&p20);
     assert_eq!(ov.len(), 20);
@@ -350,7 +366,10 @@ fn refinement_relation_requires_score_and_span_equivalence() {
             ..SearchConfig::default()
         },
     );
-    assert_eq!(c.refinement_relation(&e_fwd, &e_rev), RefinementRelation::Equivalent);
+    assert_eq!(
+        c.refinement_relation(&e_fwd, &e_rev),
+        RefinementRelation::Equivalent
+    );
 }
 
 #[test]

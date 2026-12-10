@@ -279,7 +279,8 @@ where
             let raw_name = &buf[off + layout.off_name..off + d_reclen];
             let name_len = match layout.off_namlen {
                 Some(off_nl) => {
-                    let nl = u16::from_ne_bytes([buf[off + off_nl], buf[off + off_nl + 1]]) as usize;
+                    let nl =
+                        u16::from_ne_bytes([buf[off + off_nl], buf[off + off_nl + 1]]) as usize;
                     nl.min(raw_name.len())
                 }
                 None => crate::matcher::simd::find_byte(raw_name, 0).unwrap_or(raw_name.len()),

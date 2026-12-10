@@ -77,7 +77,9 @@ impl AutomatonPrefixPruner {
     }
 
     fn compile_rule(term: &Term) -> Option<TrackedRule> {
-        if !term.is_ascii || term.raw_pattern.is_empty() || term.raw_pattern.len() > u16::MAX as usize
+        if !term.is_ascii
+            || term.raw_pattern.is_empty()
+            || term.raw_pattern.len() > u16::MAX as usize
         {
             return None;
         }

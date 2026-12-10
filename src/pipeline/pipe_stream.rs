@@ -4,9 +4,7 @@ use std::sync::{mpsc, Mutex};
 
 use crate::domain::{ScoredItem, SearchConfig, TiebreakCriterion};
 use crate::ingest::{read_delimited_slab, stream_reader_passthrough, CorpusArena};
-use crate::ports::{
-    CorpusStore, PlanEvaluator, QueryCompiler, ResultRanker, ResultSink,
-};
+use crate::ports::{CorpusStore, PlanEvaluator, QueryCompiler, ResultRanker, ResultSink};
 
 use super::emit::emit_ranked_slices;
 use super::filter::FilterStats;
@@ -53,12 +51,8 @@ pub(super) fn filter_reader_streaming<R: Read>(
     }
 
     if plan.is_empty() {
-        let matched = stream_reader_passthrough(
-            reader,
-            config.delimiter,
-            config.output_delimiter,
-            sink,
-        )?;
+        let matched =
+            stream_reader_passthrough(reader, config.delimiter, config.output_delimiter, sink)?;
         if matched == 0 && config.print_query {
             sink.flush()?;
         }
@@ -209,7 +203,13 @@ pub(super) fn filter_reader_streaming<R: Read>(
                     if !slab.is_empty() {
                         let cur_seq = seq_id;
                         seq_id += 1;
-                        if job_tx.send(PipeSlabJob { seq_id: cur_seq, slab }).is_err() {
+                        if job_tx
+                            .send(PipeSlabJob {
+                                seq_id: cur_seq,
+                                slab,
+                            })
+                            .is_err()
+                        {
                             break;
                         }
                     }

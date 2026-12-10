@@ -24,8 +24,9 @@ use fzp::tui::MockTerminalBackend;
 use fzp::walker::{default_os_dir_reader, WalkedBatch};
 
 fn make_pipeline() -> FilterPipeline {
-    let pruner_factory: PrunerFactory =
-        Arc::new(|plan: &QueryPlan| Arc::new(AutomatonPrefixPruner::new(plan)) as Arc<dyn PrefixPruner>);
+    let pruner_factory: PrunerFactory = Arc::new(|plan: &QueryPlan| {
+        Arc::new(AutomatonPrefixPruner::new(plan)) as Arc<dyn PrefixPruner>
+    });
     FilterPipeline::new(
         Arc::new(FzfQueryCompiler),
         Arc::new(FzfV2Evaluator),
@@ -196,7 +197,11 @@ fn bucket_ranker_adversarial_unsorted_pure_negation_and_long_lines() {
     // 3. Long lines (`sort_len >= 2048`) trigger comparison fallback cleanly
     let mut long_items = Vec::with_capacity(5000);
     for i in 0..5000u32 {
-        let sl = if i % 10 == 0 { 5000 - (i % 500) } else { 20 + (i % 40) };
+        let sl = if i % 10 == 0 {
+            5000 - (i % 500)
+        } else {
+            20 + (i % 40)
+        };
         long_items.push(ScoredItem {
             score: 40 + (i % 3) as i32,
             match_begin: 0,
@@ -373,7 +378,10 @@ fn interactive_controller_streaming_and_abort() {
             &InteractiveConfig::default(),
         )
         .unwrap();
-    assert_eq!(out, InteractiveOutcome::Selected(vec![b"beta/two.rs".to_vec()]));
+    assert_eq!(
+        out,
+        InteractiveOutcome::Selected(vec![b"beta/two.rs".to_vec()])
+    );
 
     let mut mock_esc = MockTerminalBackend::new(80, 20, [TermEvent::Key(KeyCode::Esc)]);
     let out_esc = ctrl
@@ -513,22 +521,13 @@ fn filter_filesystem_prunes_dead_subtrees_and_respects_fd_budget() {
             ("secret".into(), DirEntryKind::Dir),
         ],
     );
-    tree.insert(
-        "./src".into(),
-        vec![("main.rs".into(), DirEntryKind::File)],
-    );
-    tree.insert(
-        "./vendor".into(),
-        vec![("heavy".into(), DirEntryKind::Dir)],
-    );
+    tree.insert("./src".into(), vec![("main.rs".into(), DirEntryKind::File)]);
+    tree.insert("./vendor".into(), vec![("heavy".into(), DirEntryKind::Dir)]);
     tree.insert(
         "./vendor/heavy".into(),
         vec![("a.rs".into(), DirEntryKind::File)],
     );
-    tree.insert(
-        "./secret".into(),
-        vec![("deep".into(), DirEntryKind::Dir)],
-    );
+    tree.insert("./secret".into(), vec![("deep".into(), DirEntryKind::Dir)]);
     tree.insert(
         "./secret/deep".into(),
         vec![("main.rs".into(), DirEntryKind::File)],
@@ -745,7 +744,12 @@ fn differential_parity_against_installed_fzf_binary() {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        f_child.stdin.as_mut().unwrap().write_all(input.as_bytes()).unwrap();
+        f_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
         let f_out = f_child.wait_with_output().unwrap();
 
         let mut r_child = Command::new(&fzp_bin)
@@ -754,7 +758,12 @@ fn differential_parity_against_installed_fzf_binary() {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        r_child.stdin.as_mut().unwrap().write_all(input.as_bytes()).unwrap();
+        r_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
         let r_out = r_child.wait_with_output().unwrap();
 
         assert_eq!(
@@ -785,7 +794,10 @@ fn streaming_pipe_handles_fragmented_utf8_eintr_errors_recycling_and_matches_cor
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.step += 1;
             if self.step.is_multiple_of(7) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "synthetic EINTR"));
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "synthetic EINTR",
+                ));
             }
             if let Some(limit) = self.fail_at {
                 if self.pos >= limit {
@@ -810,12 +822,16 @@ fn streaming_pipe_handles_fragmented_utf8_eintr_errors_recycling_and_matches_cor
     for i in 0..40_000usize {
         if i < 15_000 {
             // Non-matching band (exercises slab recycling).
-            big.extend_from_slice(format!("miss/dir_{i:05}/unrelated_file_bbbbbbbbbbbb.dat\n").as_bytes());
+            big.extend_from_slice(
+                format!("miss/dir_{i:05}/unrelated_file_bbbbbbbbbbbb.dat\n").as_bytes(),
+            );
         } else if i < 30_000 {
             if i % 10 == 0 {
                 big.extend_from_slice(format!("src/mod_{i:05}/caf\u{00e9}_main.rs\n").as_bytes());
             } else {
-                big.extend_from_slice(format!("other/dir_{i:05}/zzzzzzzzzzzzzzzzzzzz.txt\n").as_bytes());
+                big.extend_from_slice(
+                    format!("other/dir_{i:05}/zzzzzzzzzzzzzzzzzzzz.txt\n").as_bytes(),
+                );
             }
         } else {
             big.extend_from_slice(format!("src/dense_{i:05}/main_worker.rs\n").as_bytes());
@@ -832,7 +848,8 @@ fn streaming_pipe_handles_fragmented_utf8_eintr_errors_recycling_and_matches_cor
     let arena = CorpusArena::from_bytes(big.clone());
     for q in ["srcmainrs", "cafe", "zzzz_none", ""] {
         let mut expected = VecSink::new();
-        pipe.filter_corpus(&arena, q, &cfg, false, &mut expected).unwrap();
+        pipe.filter_corpus(&arena, q, &cfg, false, &mut expected)
+            .unwrap();
 
         let mut actual = VecSink::new();
         let reader = FragmentedEintrReader {
@@ -908,7 +925,6 @@ fn pipelined_wave_emit_cancels_cleanly_on_broken_pipe_without_deadlock() {
     assert_eq!(res.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
 }
 
-
 #[test]
 fn differential_ansi_field_and_tac_parity_against_installed_fzf() {
     use std::io::Write;
@@ -958,11 +974,32 @@ a3\n";
         (&["-d", ":", "--nth=1,3", "-f", "alpha gamma"], None),
         (&["-d", ":", "--nth=1,3", "-f", "ag"], None),
         (&["-d", ":", "--nth=1..2", "-f", "a:b"], None),
-        (&["-d", ":", "--nth=2..", "-f", "a", "--tiebreak=length"], None),
-        (&["-d", ":", "--with-nth=2", "-f", "a", "--tiebreak=length"], None),
+        (
+            &["-d", ":", "--nth=2..", "-f", "a", "--tiebreak=length"],
+            None,
+        ),
+        (
+            &["-d", ":", "--with-nth=2", "-f", "a", "--tiebreak=length"],
+            None,
+        ),
         (&["-d", ":", "--with-nth=3,1", "-f", "beta"], None),
-        (&["-d", ":", "--with-nth=3,1", "--nth=1", "-f", "gamma"], None),
-        (&["--ansi", "-d", ":", "--with-nth=2..", "--nth=1", "--tac", "-f", "a"], None),
+        (
+            &["-d", ":", "--with-nth=3,1", "--nth=1", "-f", "gamma"],
+            None,
+        ),
+        (
+            &[
+                "--ansi",
+                "-d",
+                ":",
+                "--with-nth=2..",
+                "--nth=1",
+                "--tac",
+                "-f",
+                "a",
+            ],
+            None,
+        ),
         (&["--ansi", "-d", ":", "--nth=2", "-f", "beta"], None),
         (&["--nth=2", "-f", "mid"], None),
         (&["-d", "[/:]", "--nth=2", "-f", "main"], None),
@@ -981,9 +1018,15 @@ a3\n";
     for &(args, env_opts) in cases {
         for use_mmap in [false, true] {
             let mut f_cmd = Command::new("fzf");
-            f_cmd.args(args).env_remove("FZF_DEFAULT_OPTS").env_remove("FZP_DEFAULT_OPTS");
+            f_cmd
+                .args(args)
+                .env_remove("FZF_DEFAULT_OPTS")
+                .env_remove("FZP_DEFAULT_OPTS");
             let mut r_cmd = Command::new(&fzp_bin);
-            r_cmd.args(args).env_remove("FZF_DEFAULT_OPTS").env_remove("FZP_DEFAULT_OPTS");
+            r_cmd
+                .args(args)
+                .env_remove("FZF_DEFAULT_OPTS")
+                .env_remove("FZP_DEFAULT_OPTS");
             if let Some(eo) = env_opts {
                 f_cmd.env("FZF_DEFAULT_OPTS", eo);
                 r_cmd.env("FZF_DEFAULT_OPTS", eo);
@@ -997,11 +1040,22 @@ a3\n";
                     r_cmd.stdin(Stdio::from(f2)).output().unwrap(),
                 )
             } else {
-                let mut fc = f_cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+                let mut fc = f_cmd
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
                 fc.stdin.as_mut().unwrap().write_all(corpus).unwrap();
-                let mut rc = r_cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+                let mut rc = r_cmd
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
                 rc.stdin.as_mut().unwrap().write_all(corpus).unwrap();
-                (fc.wait_with_output().unwrap(), rc.wait_with_output().unwrap())
+                (
+                    fc.wait_with_output().unwrap(),
+                    rc.wait_with_output().unwrap(),
+                )
             };
 
             assert_eq!(
@@ -1088,10 +1142,10 @@ fn interactive_preview_bind_expect_header_tac_and_inline_height() {
         80,
         20,
         vec![
-            TermEvent::Key(KeyCode::CtrlY), // execute-silent(copy 'gamma')
-            TermEvent::Key(KeyCode::CtrlE), // execute(edit 'gamma') -> suspend/resume
-            TermEvent::Key(KeyCode::CtrlT), // toggle-preview off
-            TermEvent::Key(KeyCode::CtrlT), // toggle-preview back on
+            TermEvent::Key(KeyCode::CtrlY),     // execute-silent(copy 'gamma')
+            TermEvent::Key(KeyCode::CtrlE),     // execute(edit 'gamma') -> suspend/resume
+            TermEvent::Key(KeyCode::CtrlT),     // toggle-preview off
+            TermEvent::Key(KeyCode::CtrlT),     // toggle-preview back on
             TermEvent::Key(KeyCode::Char('r')), // triggers change:reload(gen 'r')
             TermEvent::Key(KeyCode::CtrlV), // --expect accepts top reloaded item ("rel_beta" under --tac)
         ],
@@ -1114,8 +1168,14 @@ fn interactive_preview_bind_expect_header_tac_and_inline_height() {
     assert_eq!(tty.resume_count, 1);
 
     let actions = executor.recorded_actions();
-    assert_eq!(actions[0], RecordedAction::Silent("copy 'gamma'".to_string()));
-    assert_eq!(actions[1], RecordedAction::Foreground("edit 'gamma'".to_string()));
+    assert_eq!(
+        actions[0],
+        RecordedAction::Silent("copy 'gamma'".to_string())
+    );
+    assert_eq!(
+        actions[1],
+        RecordedAction::Foreground("edit 'gamma'".to_string())
+    );
     assert_eq!(
         actions[2],
         RecordedAction::Reload {
@@ -1127,7 +1187,10 @@ fn interactive_preview_bind_expect_header_tac_and_inline_height() {
     assert_eq!(ctrl.last_query, "r");
     assert_eq!(ctrl.last_expect_key.as_deref(), Some("ctrl-v"));
     // Under --tac, "rel_beta" comes before "rel_alpha" (RELOAD_HDR was pinned as header line).
-    assert_eq!(outcome, InteractiveOutcome::Selected(vec![b"rel_beta".to_vec()]));
+    assert_eq!(
+        outcome,
+        InteractiveOutcome::Selected(vec![b"rel_beta".to_vec()])
+    );
 
     // Verify outer border, static/pinned headers, scripted preview content, and CtrlT toggle-off.
     let decoded_frames: Vec<String> = tty
@@ -1221,7 +1284,12 @@ fn shell_integration_scripts_emit_valid_zsh_bash_fish() {
                 .stderr(Stdio::piped())
                 .spawn()
             {
-                child.stdin.as_mut().unwrap().write_all(text.as_bytes()).unwrap();
+                child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(text.as_bytes())
+                    .unwrap();
                 let chk = child.wait_with_output().unwrap();
                 assert!(
                     chk.status.success(),

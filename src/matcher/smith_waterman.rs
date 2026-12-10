@@ -157,9 +157,21 @@ fn eval_plan_single_phase(
 
     Some(TermMatch {
         score: total_score,
-        begin: if any_positive && needs_span { min_begin } else { 0 },
-        end: if any_positive && needs_span { max_end } else { 0 },
-        min_end: if any_positive && needs_span { min_end } else { 0 },
+        begin: if any_positive && needs_span {
+            min_begin
+        } else {
+            0
+        },
+        end: if any_positive && needs_span {
+            max_end
+        } else {
+            0
+        },
+        min_end: if any_positive && needs_span {
+            min_end
+        } else {
+            0
+        },
     })
 }
 
@@ -280,11 +292,7 @@ impl PlanEvaluator for FzfV2Evaluator {
                     )
                     .is_some()
                 };
-                return if !exists {
-                    Some(TermMatch::ZERO)
-                } else {
-                    None
-                };
+                return if !exists { Some(TermMatch::ZERO) } else { None };
             }
             let order_one = [0usize];
             return eval_plan_single_phase(
@@ -350,8 +358,8 @@ impl PlanEvaluator for FzfV2Evaluator {
         let mut winners = [0usize; 16];
         let last_pos = nc - 1;
         let last_ci = order[last_pos];
-        let last_is_single_pos = plan.clauses[last_ci].terms.len() == 1
-            && !plan.clauses[last_ci].terms[0].inverse;
+        let last_is_single_pos =
+            plan.clauses[last_ci].terms.len() == 1 && !plan.clauses[last_ci].terms[0].inverse;
         let prefilter_limit = if last_is_single_pos { last_pos } else { nc };
 
         for &ci in &order[..prefilter_limit] {
@@ -386,15 +394,8 @@ impl PlanEvaluator for FzfV2Evaluator {
 
         if last_is_single_pos {
             let t = &plan.clauses[last_ci].terms[0];
-            let tm = match_term_ascii_inner(
-                t,
-                text,
-                scheme,
-                plan.forward,
-                needs_span,
-                scratch,
-                None,
-            )?;
+            let tm =
+                match_term_ascii_inner(t, text, scheme, plan.forward, needs_span, scratch, None)?;
             total_score = tm.score;
             if needs_span {
                 min_begin = tm.begin;
@@ -409,15 +410,8 @@ impl PlanEvaluator for FzfV2Evaluator {
             if t.inverse {
                 continue;
             }
-            let tm = match_term_ascii_inner(
-                t,
-                text,
-                scheme,
-                plan.forward,
-                needs_span,
-                scratch,
-                None,
-            )?;
+            let tm =
+                match_term_ascii_inner(t, text, scheme, plan.forward, needs_span, scratch, None)?;
             total_score = total_score.saturating_add(tm.score);
             if needs_span {
                 if tm.begin < min_begin {
@@ -435,9 +429,21 @@ impl PlanEvaluator for FzfV2Evaluator {
 
         Some(TermMatch {
             score: total_score,
-            begin: if any_positive && needs_span { min_begin } else { 0 },
-            end: if any_positive && needs_span { max_end } else { 0 },
-            min_end: if any_positive && needs_span { min_end } else { 0 },
+            begin: if any_positive && needs_span {
+                min_begin
+            } else {
+                0
+            },
+            end: if any_positive && needs_span {
+                max_end
+            } else {
+                0
+            },
+            min_end: if any_positive && needs_span {
+                min_end
+            } else {
+                0
+            },
         })
     }
 

@@ -73,7 +73,10 @@ fn multi_selection_preserved_when_matches_empty_on_enter_accept_and_accept_non_e
                 &ui,
             )
             .unwrap();
-        assert_eq!(out_bind, InteractiveOutcome::Selected(vec![b"alpha".to_vec()]));
+        assert_eq!(
+            out_bind,
+            InteractiveOutcome::Selected(vec![b"alpha".to_vec()])
+        );
     }
 
     // Without selection on 0 matches, AcceptNonEmpty stays open while Accept returns NoMatch.
@@ -268,7 +271,13 @@ fn focus_event_ranks_cursor_and_reactive_hook_recomputes_geometry() {
         &InteractiveConfig::default(),
     );
     let mut hits = 0usize;
-    recompute_matches(&mut state, &FzfQueryCompiler, &FzfV2Evaluator, &ctx, &mut hits);
+    recompute_matches(
+        &mut state,
+        &FzfQueryCompiler,
+        &FzfV2Evaluator,
+        &ctx,
+        &mut hits,
+    );
     state.dirty = false;
     state.ranked_prefix = 0;
     ensure_viewport_ranked(&mut state, 4, &BucketRanker, &ctx);
@@ -356,7 +365,10 @@ fn key_editing_ctrl_d_alt_backspace_unicode_cancel_ctrl_q_and_viewport_clamp() {
         )
         .unwrap();
     assert_eq!(ctrl.last_query, "");
-    assert_eq!(out_c1, InteractiveOutcome::Selected(vec![b"alpha".to_vec()]));
+    assert_eq!(
+        out_c1,
+        InteractiveOutcome::Selected(vec![b"alpha".to_vec()])
+    );
 
     let mut tty_cancel2 = ScriptedBackend::from_events(
         80,
@@ -426,7 +438,13 @@ fn key_editing_ctrl_d_alt_backspace_unicode_cancel_ctrl_q_and_viewport_clamp() {
     );
     let ctx = SessionCtx::new(&search_cfg, &ui_cfg);
     let mut hits = 0usize;
-    recompute_matches(&mut vstate, &FzfQueryCompiler, &FzfV2Evaluator, &ctx, &mut hits);
+    recompute_matches(
+        &mut vstate,
+        &FzfQueryCompiler,
+        &FzfV2Evaluator,
+        &ctx,
+        &mut hits,
+    );
     vstate.cursor_pos = 8;
     vstate.scroll_offset = 6;
     clamp_viewport(&mut vstate, 8);
@@ -452,7 +470,10 @@ fn expect_preserves_user_spelling_and_returns_no_match_on_empty() {
             &ui_cfg,
         )
         .unwrap();
-    assert_eq!(out_hit, InteractiveOutcome::Selected(vec![b"alpha".to_vec()]));
+    assert_eq!(
+        out_hit,
+        InteractiveOutcome::Selected(vec![b"alpha".to_vec()])
+    );
     assert_eq!(ctrl.last_expect_key.as_deref(), Some("CTRL-V"));
 
     let mut tty_miss = ScriptedBackend::from_events(

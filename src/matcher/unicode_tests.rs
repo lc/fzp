@@ -76,15 +76,48 @@ fn normalize_commutes_with_lowercase_for_every_mapped_entry() {
 
 #[test]
 fn char_class_schemes() {
-    assert_eq!(char_class_unicode('/', ScoreScheme::Default), CharClass::Delimiter);
-    assert_eq!(char_class_unicode(':', ScoreScheme::Default), CharClass::Delimiter);
-    assert_eq!(char_class_unicode('/', ScoreScheme::Path), CharClass::Delimiter);
-    assert_eq!(char_class_unicode(':', ScoreScheme::Path), CharClass::NonWord);
-    assert_eq!(char_class_unicode('/', ScoreScheme::History), CharClass::NonWord);
-    assert_eq!(char_class_unicode('\x0b', ScoreScheme::Default), CharClass::White);
-    assert_eq!(char_class_unicode('é', ScoreScheme::Default), CharClass::Lower);
-    assert_eq!(char_class_unicode('É', ScoreScheme::Default), CharClass::Upper);
-    assert_eq!(char_class_unicode('漢', ScoreScheme::Default), CharClass::Letter);
-    assert_eq!(char_class_unicode('٣', ScoreScheme::Default), CharClass::Number);
-    assert_eq!(char_class_unicode('\u{00A0}', ScoreScheme::Default), CharClass::White);
+    assert_eq!(
+        char_class_unicode('/', ScoreScheme::Default),
+        CharClass::Delimiter
+    );
+    assert_eq!(
+        char_class_unicode(':', ScoreScheme::Default),
+        CharClass::Delimiter
+    );
+    assert_eq!(
+        char_class_unicode('/', ScoreScheme::Path),
+        CharClass::Delimiter
+    );
+    assert_eq!(
+        char_class_unicode(':', ScoreScheme::Path),
+        CharClass::NonWord
+    );
+    assert_eq!(
+        char_class_unicode('/', ScoreScheme::History),
+        CharClass::NonWord
+    );
+    assert_eq!(
+        char_class_unicode('\x0b', ScoreScheme::Default),
+        CharClass::White
+    );
+    assert_eq!(
+        char_class_unicode('é', ScoreScheme::Default),
+        CharClass::Lower
+    );
+    assert_eq!(
+        char_class_unicode('É', ScoreScheme::Default),
+        CharClass::Upper
+    );
+    assert_eq!(
+        char_class_unicode('漢', ScoreScheme::Default),
+        CharClass::Letter
+    );
+    assert_eq!(
+        char_class_unicode('٣', ScoreScheme::Default),
+        CharClass::Number
+    );
+    assert_eq!(
+        char_class_unicode('\u{00A0}', ScoreScheme::Default),
+        CharClass::White
+    );
 }

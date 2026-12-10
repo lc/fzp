@@ -114,6 +114,10 @@ python3 benches/compare_fzf.py /path/to/large/directory
 
 ## Development
 
+`rust-toolchain.toml` pins Rust 1.95.0 with rustfmt and Clippy for development and CI. Rustup selects it automatically in this repository. The minimum supported compiler remains Rust 1.88; use an explicit toolchain override to check it.
+
+Format Rust code with `cargo fmt --all`. The repository uses rustfmt's standard 2021 style, configured in `rustfmt.toml`; CI checks formatting on pushes and pull requests.
+
 Run the full unit, integration, and differential `fzf` parity test suite:
 
 ```bash

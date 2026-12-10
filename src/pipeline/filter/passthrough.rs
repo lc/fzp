@@ -18,7 +18,11 @@ pub(super) fn skip_lines_in_slab(slab: &[u8], delim: u8, remaining: &mut usize) 
             None => slab.len(),
         };
         *remaining -= 1;
-        pos = if end < slab.len() { end + 1 } else { slab.len() };
+        pos = if end < slab.len() {
+            end + 1
+        } else {
+            slab.len()
+        };
     }
     pos
 }
@@ -98,7 +102,11 @@ pub(super) fn passthrough_corpus(
                 };
                 sink.write_item(out_line, out_delim)?;
                 count += 1;
-                pos = if end < slab.len() { end + 1 } else { slab.len() };
+                pos = if end < slab.len() {
+                    end + 1
+                } else {
+                    slab.len()
+                };
             }
         }
         if count > 0 || config.print_query {

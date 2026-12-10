@@ -97,9 +97,7 @@ pub(super) fn eval_lines_batch_impl(
 mod batch_neon {
     use crate::domain::{QueryPlan, ScoreScheme, Term, TermKind, TermMatch};
     use crate::matcher::exact::term_exists_ascii;
-    use crate::matcher::neon_dp::{
-        with_neon_ws, BatchSurvivor, NeonBatchWorkspace, MAX_W8,
-    };
+    use crate::matcher::neon_dp::{with_neon_ws, BatchSurvivor, NeonBatchWorkspace, MAX_W8};
     use crate::matcher::query::{
         byte_rarity_weight, compute_conjunctive_eval_order, is_ultra_rare_byte,
     };
@@ -132,14 +130,9 @@ mod batch_neon {
                 "eval_lines_batch called with is_ascii=true on non-ASCII line"
             );
             if !is_ascii {
-                if let Some(tm) = evaluator.eval_plan_hint(
-                    plan,
-                    text,
-                    ctx.scheme,
-                    false,
-                    ctx.needs_span,
-                    scratch,
-                ) {
+                if let Some(tm) =
+                    evaluator.eval_plan_hint(plan, text, ctx.scheme, false, ctx.needs_span, scratch)
+                {
                     out.push((idx, tm));
                 }
                 continue;
@@ -333,8 +326,8 @@ mod batch_neon {
                     "eval_multiclause_batch_neon called with is_ascii=true on non-ASCII line"
                 );
                 if !is_ascii {
-                    if let Some(tm) = evaluator
-                        .eval_plan_hint(plan, text, scheme, false, needs_span, scratch)
+                    if let Some(tm) =
+                        evaluator.eval_plan_hint(plan, text, scheme, false, needs_span, scratch)
                     {
                         out.push((idx, tm));
                     }

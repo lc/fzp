@@ -85,7 +85,10 @@ fn partition_delimited_ranges_all_edge_cases() {
         (b"\n\n\n\n", b'\n'),
         (b"\n", b'\n'),
         (b"single_huge_line_without_any_delimiter_at_all", b'\n'),
-        (b"very_long_first_line_1234567890_abcdef\nx\ny\nz\nw\n", b'\n'),
+        (
+            b"very_long_first_line_1234567890_abcdef\nx\ny\nz\nw\n",
+            b'\n',
+        ),
         (b"a\nb\n\nc\n\n\nd", b'\n'),
         (b"foo\0bar\0\0baz\0", b'\0'),
         (b"foo\0bar\0baz", b'\0'),
@@ -326,7 +329,12 @@ fn buffered_stdout_sink_caps_direct_write_raw_at_2_mib() {
 
     assert_eq!(
         recorder.chunk_sizes,
-        vec![4, MAX_DIRECT_WRITE_BYTES, MAX_DIRECT_WRITE_BYTES, 1024 * 1024 + 123]
+        vec![
+            4,
+            MAX_DIRECT_WRITE_BYTES,
+            MAX_DIRECT_WRITE_BYTES,
+            1024 * 1024 + 123
+        ]
     );
     assert!(recorder
         .chunk_sizes
@@ -347,7 +355,10 @@ impl<'a> Read for EintrTrickleReader<'a> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.step += 1;
         if self.step % 2 == 1 {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated EINTR"));
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "simulated EINTR",
+            ));
         }
         if self.pos >= self.data.len() {
             return Ok(0);
@@ -367,8 +378,8 @@ fn stream_passthrough_empty_trailing_delim_nul_translation_and_eintr() {
     assert!(sink.as_bytes().is_empty());
 
     let mut sink = VecSink::new();
-    let rc = stream_reader_passthrough(Cursor::new(b"alpha\nbeta\n"), b'\n', b'\n', &mut sink)
-        .unwrap();
+    let rc =
+        stream_reader_passthrough(Cursor::new(b"alpha\nbeta\n"), b'\n', b'\n', &mut sink).unwrap();
     assert_eq!(rc, 1);
     assert_eq!(sink.as_bytes(), b"alpha\nbeta\n");
 
@@ -401,8 +412,8 @@ fn stream_passthrough_empty_trailing_delim_nul_translation_and_eintr() {
 
     // NUL input ending with literal '\n' (not NUL) must still get a trailing '\n'.
     let mut sink = VecSink::new();
-    let rc = stream_reader_passthrough(Cursor::new(b"line_with_nl\n"), b'\0', b'\n', &mut sink)
-        .unwrap();
+    let rc =
+        stream_reader_passthrough(Cursor::new(b"line_with_nl\n"), b'\0', b'\n', &mut sink).unwrap();
     assert_eq!(rc, 1);
     assert_eq!(sink.as_bytes(), b"line_with_nl\n\n");
 

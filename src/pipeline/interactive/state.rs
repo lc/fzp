@@ -64,10 +64,7 @@ pub(super) struct InitialInput {
 }
 
 impl InitialInput {
-    pub(super) fn streaming(
-        rx: mpsc::Receiver<WalkedBatch>,
-        cancel: Arc<AtomicBool>,
-    ) -> Self {
+    pub(super) fn streaming(rx: mpsc::Receiver<WalkedBatch>, cancel: Arc<AtomicBool>) -> Self {
         Self {
             arena: CorpusArena::empty(),
             all_spans: Vec::new(),
@@ -241,11 +238,10 @@ pub(super) fn resolve_screen_mode(term_rows: u16, ui_cfg: &InteractiveConfig) ->
     match ui_cfg.height.resolve_max_rows(term_rows, ui_cfg.min_height) {
         None => ScreenMode::Alternate,
         Some(max_rows) => {
-            let chrome_min = ((ui_cfg.border.has_top() as u16)
-                + (ui_cfg.border.has_bottom() as u16)
-                + 2)
-            .min(max_rows)
-            .max(1);
+            let chrome_min =
+                ((ui_cfg.border.has_top() as u16) + (ui_cfg.border.has_bottom() as u16) + 2)
+                    .min(max_rows)
+                    .max(1);
             let min_rows = if ui_cfg.height.is_adaptive() {
                 chrome_min
             } else {
@@ -295,8 +291,7 @@ pub(super) fn update_adaptive_height(
         return Ok(());
     };
 
-    let border_rows =
-        (ui_cfg.border.has_top() as usize) + (ui_cfg.border.has_bottom() as usize);
+    let border_rows = (ui_cfg.border.has_top() as usize) + (ui_cfg.border.has_bottom() as usize);
     let total_headers = ui_cfg.header.len() + state.header_lines.len();
     let list_needed = 2 + total_headers + state.matches.len();
     let inner_needed = match ui_cfg.preview.as_ref() {

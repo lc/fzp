@@ -111,14 +111,7 @@ pub(super) fn render_preview_pane(
         }
 
         if row < rect.h && (!emitted_any || chunk_start < line.len()) {
-            emit_wrapped_chunk(
-                buf,
-                rect,
-                row,
-                chunk_sgr,
-                &line[chunk_start..pos],
-                no_color,
-            );
+            emit_wrapped_chunk(buf, rect, row, chunk_sgr, &line[chunk_start..pos], no_color);
             row += 1;
         }
 

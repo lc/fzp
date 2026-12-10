@@ -217,9 +217,7 @@ pub(super) use lane16::dispatch_16lane;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(super) use lane8::dispatch_8lane;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-pub(super) use shared::{
-    with_neon_ws, BatchSurvivor, NeonBatchWorkspace, Win16, Win8Meta, MAX_W8,
-};
+pub(super) use shared::{with_neon_ws, BatchSurvivor, NeonBatchWorkspace, Win16, Win8Meta, MAX_W8};
 
 #[cfg(test)]
 #[path = "../neon_dp_tests.rs"]

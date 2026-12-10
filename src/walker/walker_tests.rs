@@ -8,7 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::engine::{normalize_root, prefix_to_open_path};
 use super::*;
 use crate::domain::{DirEntryKind, WalkerConfig};
-use crate::ports::{DirBatchStatus, DirHandle, PrefixDecision, PrefixPruner, PrefixState, StatInfo};
+use crate::ports::{
+    DirBatchStatus, DirHandle, PrefixDecision, PrefixPruner, PrefixState, StatInfo,
+};
 
 struct AllowAllPruner;
 impl PrefixPruner for AllowAllPruner {
@@ -93,14 +95,20 @@ fn root_normalization_and_open_path_cases() {
     assert_eq!(normalize_root("sub"), (b"sub/".to_vec(), true));
     assert_eq!(normalize_root("sub/"), (b"sub/".to_vec(), true));
     assert_eq!(normalize_root("/abs/path/"), (b"/abs/path/".to_vec(), true));
-    assert_eq!(normalize_root("/abs//path/./sub//"), (b"/abs/path/sub/".to_vec(), true));
+    assert_eq!(
+        normalize_root("/abs//path/./sub//"),
+        (b"/abs/path/sub/".to_vec(), true)
+    );
     assert_eq!(normalize_root("a//b/./c/."), (b"a/b/c/".to_vec(), true));
     assert_eq!(normalize_root("/./"), (b"/".to_vec(), true));
     assert_eq!(normalize_root("//./."), (b"/".to_vec(), true));
     assert_eq!(normalize_root(".."), (b"../".to_vec(), true));
     assert_eq!(normalize_root(".././sub//x"), (b"../sub/x/".to_vec(), true));
     assert_eq!(normalize_root(".hidden"), (b".hidden/".to_vec(), true));
-    assert_eq!(normalize_root("a/.hidden/b"), (b"a/.hidden/b/".to_vec(), true));
+    assert_eq!(
+        normalize_root("a/.hidden/b"),
+        (b"a/.hidden/b/".to_vec(), true)
+    );
 
     assert_eq!(prefix_to_open_path(b""), b".");
     assert_eq!(prefix_to_open_path(b"/"), b"/");

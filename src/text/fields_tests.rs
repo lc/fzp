@@ -273,7 +273,8 @@ fn apply_with_nth_matches_fzf_delimiter_attachment_and_zero_copy_identity() {
         let tf = colon_transform("", spec);
         let projected = apply_with_nth_into(input, &tf, &mut tokens, &mut scratch);
         assert_eq!(
-            projected, expected,
+            projected,
+            expected,
             "with-nth={spec} on {:?}",
             String::from_utf8_lossy(input)
         );

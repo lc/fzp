@@ -22,7 +22,12 @@ pub(super) struct TermBatchCtx<'t> {
 
 impl<'t> TermBatchCtx<'t> {
     #[inline(always)]
-    pub(super) fn new(term: &'t Term, scheme: ScoreScheme, forward: bool, needs_span: bool) -> Self {
+    pub(super) fn new(
+        term: &'t Term,
+        scheme: ScoreScheme,
+        forward: bool,
+        needs_span: bool,
+    ) -> Self {
         let cs = term.case_sensitive;
         let pat = if cs {
             &term.raw_pattern
@@ -307,7 +312,10 @@ impl<'a> LaneDriver<'a> for Bin16Driver<'a> {
         let span = eidx - sidx;
         if span == m - 1 {
             let score = score_contiguous_ascii(text, sidx, m, ctx.scheme);
-            out.push((idx, TermMatch::single(score, sidx as u32, (eidx + 1) as u32)));
+            out.push((
+                idx,
+                TermMatch::single(score, sidx as u32, (eidx + 1) as u32),
+            ));
         } else if span < 255 {
             let slot = out.len();
             out.push((idx, TermMatch::ZERO));
@@ -502,7 +510,10 @@ impl<'a> LaneDriver<'a> for Bin8Driver<'a, '_> {
                 let w = eidx - sidx + 1;
                 if w == m {
                     let score = score_contiguous_ascii(text, sidx, m, ctx.scheme);
-                    out.push((idx, TermMatch::single(score, sidx as u32, (eidx + 1) as u32)));
+                    out.push((
+                        idx,
+                        TermMatch::single(score, sidx as u32, (eidx + 1) as u32),
+                    ));
                 } else if let Some(tm) = match_term_ascii_inner(
                     ctx.term,
                     text,

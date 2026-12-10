@@ -149,11 +149,7 @@ mod imp {
         unsafe { isatty(0) != 0 }
     }
 
-    fn set_termios_retry_eintr(
-        fd: RawFd,
-        action: c_int,
-        termios: &os::Termios,
-    ) -> io::Result<()> {
+    fn set_termios_retry_eintr(fd: RawFd, action: c_int, termios: &os::Termios) -> io::Result<()> {
         for _ in 0..MAX_TCSETATTR_EINTR_RETRIES {
             // SAFETY: `fd` is an open `/dev/tty` descriptor owned by `RawTtyBackend` for the
             // duration of this call, and `termios` is a fully initialized platform `os::Termios`.
@@ -306,10 +302,8 @@ mod imp {
                     if plan.scroll_lines > 0 {
                         let mut seq = Vec::with_capacity(40 + (plan.scroll_lines as usize) * 2);
                         // Move to bottom row so each CRLF scrolls upward by one line.
-                        let _ = io::Write::write_fmt(
-                            &mut seq,
-                            format_args!("\x1b[{};1H", term_rows),
-                        );
+                        let _ =
+                            io::Write::write_fmt(&mut seq, format_args!("\x1b[{};1H", term_rows));
                         for _ in 0..plan.scroll_lines {
                             seq.extend_from_slice(b"\r\n");
                         }
@@ -386,8 +380,7 @@ mod imp {
                         self.write_all_tty(&clear_buf)?;
                     }
                     AdaptiveTransition::GrowScroll { scroll_lines } => {
-                        let mut scroll_buf =
-                            Vec::with_capacity(24 + (scroll_lines as usize) * 2);
+                        let mut scroll_buf = Vec::with_capacity(24 + (scroll_lines as usize) * 2);
                         let _ = io::Write::write_fmt(
                             &mut scroll_buf,
                             format_args!("\x1b[{};1H", term_rows),

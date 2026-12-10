@@ -214,7 +214,15 @@ fn tiny_terminal_never_panics_with_borders_headers_and_preview() {
         assert!(pv_rows <= rows as usize);
 
         let mut view = with_query(
-            make_view(size, &ui_cfg, &search_cfg, &plan, &arena, &matches, &selected),
+            make_view(
+                size,
+                &ui_cfg,
+                &search_cfg,
+                &plan,
+                &arena,
+                &matches,
+                &selected,
+            ),
             "abc",
         );
         view.header_lines = &headers;
@@ -267,7 +275,10 @@ fn inline_origin_positions_strictly_inside_allocated_region() {
 
     let buf = render_stub(&view);
     let frame = String::from_utf8_lossy(&buf);
-    assert!(frame.contains("\x1b[15;1H"), "prompt must start at origin_row 15");
+    assert!(
+        frame.contains("\x1b[15;1H"),
+        "prompt must start at origin_row 15"
+    );
     assert!(
         frame.ends_with("\x1b[15;6H\x1b[?25h"),
         "cursor must sit on prompt at col 6"
@@ -314,7 +325,15 @@ fn preview_wrap_carries_chunk_start_sgr_and_scroll_indicator() {
     let selected = BTreeSet::new();
 
     let mut view = with_query(
-        make_view(TermSize { cols: 30, rows: 10 }, &ui_cfg, &search_cfg, &plan, &arena, &[], &selected),
+        make_view(
+            TermSize { cols: 30, rows: 10 },
+            &ui_cfg,
+            &search_cfg,
+            &plan,
+            &arena,
+            &[],
+            &selected,
+        ),
         "x",
     );
     view.preview = preview_view(&preview_lines, &pv_spec);
@@ -323,7 +342,10 @@ fn preview_wrap_carries_chunk_start_sgr_and_scroll_indicator() {
     let frame = String::from_utf8_lossy(&buf);
 
     // Preview inner width = 7 - 2 = 5: chunk 2 carries red, chunk 3 carries superseded green.
-    assert!(frame.contains(" 1/2 "), "top border must display scroll indicator");
+    assert!(
+        frame.contains(" 1/2 "),
+        "top border must display scroll indicator"
+    );
     assert!(frame.contains("\x1b[3;3Habcde"));
     assert!(frame.contains("\x1b[4;3H\x1b[31mfghij"));
     assert!(frame.contains("\x1b[5;3H\x1b[32mkl"));
@@ -339,7 +361,10 @@ fn non_ansi_nth_and_with_nth_never_interpret_escapes_and_highlight_exact_bytes()
     };
     let (arena, matches) = build_arena(&[b"key:\x1b[31mvalue"]);
     let selected = BTreeSet::new();
-    let field_2 = vec![FieldRange { begin: Some(2), end: Some(2) }];
+    let field_2 = vec![FieldRange {
+        begin: Some(2),
+        end: Some(2),
+    }];
 
     let search_with_nth = SearchConfig {
         ansi: false,
@@ -352,12 +377,23 @@ fn non_ansi_nth_and_with_nth_never_interpret_escapes_and_highlight_exact_bytes()
     };
     let plan = FzfQueryCompiler.compile("val", &search_with_nth);
     let view = with_query(
-        make_view(TermSize { cols: 30, rows: 5 }, &ui_cfg, &search_with_nth, &plan, &arena, &matches, &selected),
+        make_view(
+            TermSize { cols: 30, rows: 5 },
+            &ui_cfg,
+            &search_with_nth,
+            &plan,
+            &arena,
+            &matches,
+            &selected,
+        ),
         "val",
     );
     let buf = render_real(&view);
     let frame = String::from_utf8_lossy(&buf);
-    assert!(!frame.contains("\x1b[31m"), "non-ANSI --with-nth emitted raw red SGR: {frame:?}");
+    assert!(
+        !frame.contains("\x1b[31m"),
+        "non-ANSI --with-nth emitted raw red SGR: {frame:?}"
+    );
     assert!(
         frame.contains(" [31m\x1b[1;32mval\x1b[0m\x1b[48;5;236mue"),
         "expected sanitized ESC and exact byte highlight: {frame:?}"
@@ -374,7 +410,15 @@ fn non_ansi_nth_and_with_nth_never_interpret_escapes_and_highlight_exact_bytes()
     };
     let plan_nth = FzfQueryCompiler.compile("val", &search_nth);
     let view_nth = with_query(
-        make_view(TermSize { cols: 30, rows: 5 }, &ui_cfg, &search_nth, &plan_nth, &arena, &matches, &selected),
+        make_view(
+            TermSize { cols: 30, rows: 5 },
+            &ui_cfg,
+            &search_nth,
+            &plan_nth,
+            &arena,
+            &matches,
+            &selected,
+        ),
         "val",
     );
     let buf_nth = render_real(&view_nth);
@@ -411,12 +455,23 @@ fn ansi_with_nth_projects_osc8_and_carries_sgr_while_highlighting() {
     let plan = FzfQueryCompiler.compile("e", &search_cfg);
     let selected = BTreeSet::new();
     let view = with_query(
-        make_view(TermSize { cols: 30, rows: 6 }, &ui_cfg, &search_cfg, &plan, &arena, &matches, &selected),
+        make_view(
+            TermSize { cols: 30, rows: 6 },
+            &ui_cfg,
+            &search_cfg,
+            &plan,
+            &arena,
+            &matches,
+            &selected,
+        ),
         "e",
     );
     let buf = render_real(&view);
     let frame = String::from_utf8_lossy(&buf);
-    assert!(!frame.contains("example.com"), "OSC-8 URL leaked: {frame:?}");
+    assert!(
+        !frame.contains("example.com"),
+        "OSC-8 URL leaked: {frame:?}"
+    );
     assert!(
         frame.contains("r\x1b[1;32me\x1b[0m\x1b[48;5;236mst"),
         "OSC-8 field 2 must highlight 'e': {frame:?}"
@@ -437,16 +492,33 @@ fn header_lines_enforce_ansi_gate_and_preserve_default_cyan() {
     let plan = empty_plan();
     let selected = BTreeSet::new();
     let headers = [b"\x1b[31mREDHDR".to_vec(), b"PLAINHDR".to_vec()];
-    let no_ansi_cfg = SearchConfig { ansi: false, ..Default::default() };
-    let mut view = make_view(TermSize { cols: 30, rows: 6 }, &ui_cfg, &no_ansi_cfg, &plan, &arena, &[], &selected);
+    let no_ansi_cfg = SearchConfig {
+        ansi: false,
+        ..Default::default()
+    };
+    let mut view = make_view(
+        TermSize { cols: 30, rows: 6 },
+        &ui_cfg,
+        &no_ansi_cfg,
+        &plan,
+        &arena,
+        &[],
+        &selected,
+    );
     view.header_lines = &headers;
     let buf_plain = render_stub(&view);
     let frame_plain = String::from_utf8_lossy(&buf_plain);
-    assert!(!frame_plain.contains("\x1b[31m"), "non-ANSI headers emitted raw red SGR: {frame_plain:?}");
+    assert!(
+        !frame_plain.contains("\x1b[31m"),
+        "non-ANSI headers emitted raw red SGR: {frame_plain:?}"
+    );
     assert!(frame_plain.contains("  \x1b[36m [31mREDHDR\x1b[0m"));
     assert!(frame_plain.contains("  \x1b[36mPLAINHDR\x1b[0m"));
 
-    let ansi_cfg = SearchConfig { ansi: true, ..Default::default() };
+    let ansi_cfg = SearchConfig {
+        ansi: true,
+        ..Default::default()
+    };
     view.search_cfg = &ansi_cfg;
     let buf_ansi = render_stub(&view);
     let frame_ansi = String::from_utf8_lossy(&buf_ansi);
@@ -478,7 +550,15 @@ fn invalid_utf8_highlights_exact_bytes_and_straddled_ansi_fits_bordered_pane() {
     let search_plain = SearchConfig::default();
     let plan_ab = FzfQueryCompiler.compile("ab", &search_plain);
     let mut view_invalid = with_query(
-        make_view(TermSize { cols: 30, rows: 8 }, &ui_cfg, &search_plain, &plan_ab, &arena_invalid, &matches_invalid, &selected),
+        make_view(
+            TermSize { cols: 30, rows: 8 },
+            &ui_cfg,
+            &search_plain,
+            &plan_ab,
+            &arena_invalid,
+            &matches_invalid,
+            &selected,
+        ),
         "ab",
     );
     view_invalid.preview = preview_view(&[], &pv_spec);
@@ -491,7 +571,10 @@ fn invalid_utf8_highlights_exact_bytes_and_straddled_ansi_fits_bordered_pane() {
 
     // Invalid UTF-8 bytes straddling an ANSI escape (`\xc3\x1b[31m\xa9`) must pad to exact width.
     let (arena_straddle, matches_straddle) = build_arena(&[b"\xc3\x1b[31m\xa9"]);
-    let search_ansi = SearchConfig { ansi: true, ..Default::default() };
+    let search_ansi = SearchConfig {
+        ansi: true,
+        ..Default::default()
+    };
     let plan_empty = empty_plan();
     let mut view_straddle = make_view(
         TermSize { cols: 30, rows: 8 },
@@ -537,10 +620,8 @@ fn display_width_prevents_border_overflow_and_places_prompt_cursor_accurately() 
         ..Default::default()
     };
     // Outer inner width = 20 - 2 = 18; preview = 7 (content width 5); list width = 11.
-    let (arena, matches) = build_arena(&[
-        "a漢字漢字漢字".as_bytes(),
-        "cafe\u{0301}🚀end".as_bytes(),
-    ]);
+    let (arena, matches) =
+        build_arena(&["a漢字漢字漢字".as_bytes(), "cafe\u{0301}🚀end".as_bytes()]);
     let preview_lines = vec![
         "a漢字b".as_bytes().to_vec(),
         "cafe\u{0301}🚀".as_bytes().to_vec(),
@@ -552,14 +633,25 @@ fn display_width_prevents_border_overflow_and_places_prompt_cursor_accurately() 
 
     // Query `"漢字"` occupies 4 cells after `"> "` (2 cells) at list.x = 2 -> cursor at col 8.
     let mut view = with_query(
-        make_view(TermSize { cols: 20, rows: 10 }, &ui_cfg, &search_cfg, &plan, &arena, &matches, &selected),
+        make_view(
+            TermSize { cols: 20, rows: 10 },
+            &ui_cfg,
+            &search_cfg,
+            &plan,
+            &arena,
+            &matches,
+            &selected,
+        ),
         "漢字",
     );
     view.header_lines = &headers;
     view.preview = preview_view(&preview_lines, &pv_spec);
     let buf = render_stub(&view);
     let frame_cjk = String::from_utf8_lossy(&buf);
-    assert!(frame_cjk.ends_with("\x1b[2;8H\x1b[?25h"), "CJK cursor mismatch: {frame_cjk:?}");
+    assert!(
+        frame_cjk.ends_with("\x1b[2;8H\x1b[?25h"),
+        "CJK cursor mismatch: {frame_cjk:?}"
+    );
 
     let mut list_checked = 0usize;
     let mut pv_checked = 0usize;
@@ -569,11 +661,19 @@ fn display_width_prevents_border_overflow_and_places_prompt_cursor_accurately() 
         }
         if c == 2 && (2..=9).contains(&r) {
             list_checked += 1;
-            assert_eq!(visible_cell_width(&payload), 11, "list row {r} width mismatch");
+            assert_eq!(
+                visible_cell_width(&payload),
+                11,
+                "list row {r} width mismatch"
+            );
         }
         if c == 14 && (3..=8).contains(&r) {
             pv_checked += 1;
-            assert_eq!(visible_cell_width(&payload), 5, "preview row {r} width mismatch");
+            assert_eq!(
+                visible_cell_width(&payload),
+                5,
+                "preview row {r} width mismatch"
+            );
         }
     }
     assert_eq!(list_checked, 8);
@@ -601,7 +701,15 @@ fn display_width_prevents_border_overflow_and_places_prompt_cursor_accurately() 
     };
     let narrow_pv_lines = vec!["漢a".as_bytes().to_vec()];
     let mut narrow_view = with_query(
-        make_view(TermSize { cols: 10, rows: 6 }, &narrow_ui, &search_cfg, &plan, &arena, &matches, &selected),
+        make_view(
+            TermSize { cols: 10, rows: 6 },
+            &narrow_ui,
+            &search_cfg,
+            &plan,
+            &arena,
+            &matches,
+            &selected,
+        ),
         "漢字",
     );
     narrow_view.preview = preview_view(&narrow_pv_lines, &narrow_pv_spec);
@@ -610,7 +718,11 @@ fn display_width_prevents_border_overflow_and_places_prompt_cursor_accurately() 
     for (r, c, payload) in parse_cup_spans(&narrow_buf) {
         if c == 9 && (2..=5).contains(&r) {
             narrow_checked += 1;
-            assert_eq!(visible_cell_width(&payload), 1, "1-col preview row {r} overflow");
+            assert_eq!(
+                visible_cell_width(&payload),
+                1,
+                "1-col preview row {r} overflow"
+            );
         }
     }
     assert_eq!(narrow_checked, 4);
@@ -629,7 +741,15 @@ fn gutter_distinguishes_focused_selected_from_focused_unselected_rows() {
         ..Default::default()
     };
     let size = TermSize { cols: 20, rows: 8 };
-    let view_color = make_view(size, &ui_color, &search_cfg, &plan, &arena, &matches, &selected);
+    let view_color = make_view(
+        size,
+        &ui_color,
+        &search_cfg,
+        &plan,
+        &arena,
+        &matches,
+        &selected,
+    );
     let spans = parse_cup_spans(&render_stub(&view_color));
     let row_vis = |r: usize| -> String {
         let p = &spans.iter().find(|s| s.0 == r && s.1 == 1).unwrap().2;
@@ -639,8 +759,19 @@ fn gutter_distinguishes_focused_selected_from_focused_unselected_rows() {
     assert!(row_vis(4).starts_with("  two"));
     assert!(row_vis(5).starts_with("* three"));
 
-    let ui_plain = InteractiveConfig { no_color: true, ..ui_color };
-    let mut view_plain = make_view(size, &ui_plain, &search_cfg, &plan, &arena, &matches, &selected);
+    let ui_plain = InteractiveConfig {
+        no_color: true,
+        ..ui_color
+    };
+    let mut view_plain = make_view(
+        size,
+        &ui_plain,
+        &search_cfg,
+        &plan,
+        &arena,
+        &matches,
+        &selected,
+    );
     view_plain.cursor_pos = 1;
     let buf_plain = render_stub(&view_plain);
     let frame_plain = String::from_utf8_lossy(&buf_plain);
@@ -695,10 +826,24 @@ fn compute_list_and_preview_rows_agree_with_render_frame_on_zero_cols_and_clampe
     let expected_list = compute_list_rows_at(term, origin, eff, &ui_cfg, 0, false);
     let expected_pv = compute_preview_rows_at(term, origin, eff, &ui_cfg, false);
     let clamped = eff.min(term.rows.saturating_sub(origin.saturating_sub(1)));
-    assert_eq!(compute_list_rows(term, clamped, &ui_cfg, 0, false), expected_list);
-    assert_eq!(compute_preview_rows(term, clamped, &ui_cfg, false), expected_pv);
+    assert_eq!(
+        compute_list_rows(term, clamped, &ui_cfg, 0, false),
+        expected_list
+    );
+    assert_eq!(
+        compute_preview_rows(term, clamped, &ui_cfg, false),
+        expected_pv
+    );
 
-    let mut view = make_view(term, &ui_cfg, &search_cfg, &plan, &arena, &matches, &selected);
+    let mut view = make_view(
+        term,
+        &ui_cfg,
+        &search_cfg,
+        &plan,
+        &arena,
+        &matches,
+        &selected,
+    );
     view.origin_row = origin;
     view.effective_rows = eff;
     view.preview = preview_view(&preview_lines, &pv_spec);

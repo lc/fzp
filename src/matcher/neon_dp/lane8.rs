@@ -345,14 +345,8 @@ fn dp_neon_8lane<const WITH_SPAN: bool, const FORWARD: bool>(
         if has_ambig {
             for k in 0..8 {
                 if amb[k] != 0 {
-                    out[k] = exact_matrix_term_ascii(
-                        batch[k].text,
-                        pat,
-                        cs,
-                        scheme,
-                        FORWARD,
-                        scratch,
-                    );
+                    out[k] =
+                        exact_matrix_term_ascii(batch[k].text, pat, cs, scheme, FORWARD, scratch);
                 }
             }
         }

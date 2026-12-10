@@ -141,11 +141,7 @@ fn split_parent_and_name(path: &[u8]) -> (&[u8], &[u8]) {
 }
 
 #[inline]
-fn is_root_regular_file(
-    reader: &dyn OsDirReader,
-    open_path: &[u8],
-    config: &WalkerConfig,
-) -> bool {
+fn is_root_regular_file(reader: &dyn OsDirReader, open_path: &[u8], config: &WalkerConfig) -> bool {
     let Some(info) = reader.stat_entry(None, open_path, config.follow_symlinks) else {
         return false;
     };
@@ -747,16 +743,21 @@ impl ParallelWalker {
     {
         let batch_size = batch_size.max(1);
         let on_batch_ref: &(dyn Fn(WalkedBatch) + Send + Sync) = &on_batch;
-        self.run_workers(config, pruner, Some(cancel), |env, read_buf_size, direct| {
-            let mut ws = WorkerScratch::new(
-                read_buf_size,
-                BatchEmitter::for_stream(batch_size, on_batch_ref),
-            );
-            run_worker_loop(env, &mut ws, direct);
-            if !env.is_aborted() {
-                ws.emitter.flush();
-            }
-        });
+        self.run_workers(
+            config,
+            pruner,
+            Some(cancel),
+            |env, read_buf_size, direct| {
+                let mut ws = WorkerScratch::new(
+                    read_buf_size,
+                    BatchEmitter::for_stream(batch_size, on_batch_ref),
+                );
+                run_worker_loop(env, &mut ws, direct);
+                if !env.is_aborted() {
+                    ws.emitter.flush();
+                }
+            },
+        );
     }
 }
 

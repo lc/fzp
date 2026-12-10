@@ -59,7 +59,9 @@ fn parse_char_class(inner: &str) -> Result<Vec<u8>, String> {
         return Err("empty character class in delimiter".to_string());
     }
     if !inner.is_ascii() {
-        return Err(format!("non-ASCII character in delimiter class '[{inner}]'"));
+        return Err(format!(
+            "non-ASCII character in delimiter class '[{inner}]'"
+        ));
     }
 
     let bytes = inner.as_bytes();
@@ -621,7 +623,9 @@ fn eval_nth_impl<const TRACE: bool>(
             let end = tr.end;
             return Some((tr, end));
         }
-        let tm = ctx.evaluator.eval_plan(ctx.plan, slice, ctx.scheme, scratch)?;
+        let tm = ctx
+            .evaluator
+            .eval_plan(ctx.plan, slice, ctx.scheme, scratch)?;
         let shifted = if lo != 0 {
             shift_term_match(tm, rune_offset(ctx.text, lo))
         } else {
@@ -643,7 +647,13 @@ fn eval_nth_impl<const TRACE: bool>(
             if term.inverse {
                 let matched_any = ranges.iter().any(|&(lo, hi)| {
                     ctx.evaluator
-                        .match_term(term, &ctx.text[lo..hi], ctx.scheme, ctx.plan.literal, scratch)
+                        .match_term(
+                            term,
+                            &ctx.text[lo..hi],
+                            ctx.scheme,
+                            ctx.plan.literal,
+                            scratch,
+                        )
                         .is_some()
                 });
                 if !matched_any {

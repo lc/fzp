@@ -59,7 +59,9 @@ impl InteractiveController {
             state.need_result_events = false;
 
             if !waiting_for_initial_data {
-                if let Some(out) = self.dispatch_event(&BindEvent::Result, state, backend, ctx, 1)? {
+                if let Some(out) =
+                    self.dispatch_event(&BindEvent::Result, state, backend, ctx, 1)?
+                {
                     return Ok(Some(out));
                 }
                 if state.stream_done {
@@ -258,12 +260,19 @@ impl InteractiveController {
                 }
                 BindAction::Up => move_cursor(state, ctx.ui_cfg.layout, 1, CursorDir::Up),
                 BindAction::Down => move_cursor(state, ctx.ui_cfg.layout, 1, CursorDir::Down),
-                BindAction::PageUp => move_cursor(state, ctx.ui_cfg.layout, list_rows, CursorDir::Up),
+                BindAction::PageUp => {
+                    move_cursor(state, ctx.ui_cfg.layout, list_rows, CursorDir::Up)
+                }
                 BindAction::PageDown => {
                     move_cursor(state, ctx.ui_cfg.layout, list_rows, CursorDir::Down);
                 }
                 BindAction::HalfPageUp => {
-                    move_cursor(state, ctx.ui_cfg.layout, (list_rows / 2).max(1), CursorDir::Up);
+                    move_cursor(
+                        state,
+                        ctx.ui_cfg.layout,
+                        (list_rows / 2).max(1),
+                        CursorDir::Up,
+                    );
                 }
                 BindAction::HalfPageDown => {
                     move_cursor(
@@ -318,9 +327,7 @@ impl InteractiveController {
                     if !state.query.is_empty() {
                         state.query.clear();
                         state.cursor_byte = 0;
-                        if let Some(out) =
-                            self.on_query_changed(state, backend, ctx, depth + 1)?
-                        {
+                        if let Some(out) = self.on_query_changed(state, backend, ctx, depth + 1)? {
                             return Ok(Some(out));
                         }
                     }

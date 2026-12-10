@@ -45,7 +45,10 @@ pub(super) fn parallel_copy_from_slice<T: Copy + Send + Sync>(
 
 /// Contiguously groups non-empty `chunks` into at most `max_groups` balanced groups,
 /// preserving exact chunk order so stability across chunks is maintained.
-pub(super) fn group_non_empty_chunks<T>(chunks: Vec<Vec<T>>, max_groups: usize) -> Vec<Vec<Vec<T>>> {
+pub(super) fn group_non_empty_chunks<T>(
+    chunks: Vec<Vec<T>>,
+    max_groups: usize,
+) -> Vec<Vec<Vec<T>>> {
     let max_groups = max_groups.max(1);
     if chunks.len() <= max_groups {
         return chunks.into_iter().map(|c| vec![c]).collect();
@@ -58,9 +61,7 @@ pub(super) fn group_non_empty_chunks<T>(chunks: Vec<Vec<T>>, max_groups: usize) 
 
     for chunk in chunks {
         let clen = chunk.len();
-        if !cur.is_empty()
-            && cur_len.saturating_add(clen) > target
-            && groups.len() + 1 < max_groups
+        if !cur.is_empty() && cur_len.saturating_add(clen) > target && groups.len() + 1 < max_groups
         {
             groups.push(std::mem::take(&mut cur));
             cur_len = 0;
@@ -281,7 +282,11 @@ pub(super) fn try_counting_sort_2pass_path<T: Copy>(
     counting_scatter_to_vec(bucket, scratch, &cl, |it| sort_len_fn(it) as usize);
     counting_scatter_into_slice(&scratch[..len], bucket, &cp, |it| {
         let pk = pathname_key_fn(it);
-        if pk == u32::MAX { dir_b } else { pk as usize }
+        if pk == u32::MAX {
+            dir_b
+        } else {
+            pk as usize
+        }
     });
     true
 }

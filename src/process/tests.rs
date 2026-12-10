@@ -9,9 +9,9 @@ use crate::domain::WalkedBatch;
 use crate::ingest::spawn_reader_stream;
 #[cfg(unix)]
 use crate::ports::{ActionExecutor, PreviewRequest, PreviewRunner, PreviewSnapshot};
+use crate::process::MAX_PREVIEW_BYTES;
 #[cfg(unix)]
 use crate::process::{AsyncPreviewRunner, PosixActionExecutor, MAX_PREVIEW_LINES};
-use crate::process::MAX_PREVIEW_BYTES;
 
 #[cfg(unix)]
 fn wait_for_final_snapshot(
@@ -240,10 +240,7 @@ fn posix_executor_execute_silent_exit_codes() {
     let exec = PosixActionExecutor::new();
     assert_eq!(exec.execute_silent("true").unwrap(), 0);
     assert_eq!(exec.execute_silent("exit 42").unwrap(), 42);
-    assert_eq!(
-        exec.execute_silent("echo noisy; echo err >&2").unwrap(),
-        0
-    );
+    assert_eq!(exec.execute_silent("echo noisy; echo err >&2").unwrap(), 0);
 }
 
 #[cfg(unix)]
@@ -360,13 +357,19 @@ fn stream_reader_handles_fragmented_utf8_missing_trailing_delim_and_nul() {
         vec![b"a\nb".to_vec(), b"c".to_vec(), b"d".to_vec()]
     );
 
-    let (rx_empty, handle_empty) =
-        spawn_reader_stream(io::Cursor::new(Vec::<u8>::new()), b'\n', Arc::new(AtomicBool::new(false)));
+    let (rx_empty, handle_empty) = spawn_reader_stream(
+        io::Cursor::new(Vec::<u8>::new()),
+        b'\n',
+        Arc::new(AtomicBool::new(false)),
+    );
     assert!(collect_batch_items(rx_empty).is_empty());
     handle_empty.join().unwrap();
 
-    let (rx_blank, handle_blank) =
-        spawn_reader_stream(io::Cursor::new(b"\n".to_vec()), b'\n', Arc::new(AtomicBool::new(false)));
+    let (rx_blank, handle_blank) = spawn_reader_stream(
+        io::Cursor::new(b"\n".to_vec()),
+        b'\n',
+        Arc::new(AtomicBool::new(false)),
+    );
     assert_eq!(collect_batch_items(rx_blank), vec![Vec::<u8>::new()]);
     handle_blank.join().unwrap();
 }
@@ -476,8 +479,11 @@ fn preview_runner_cancel_kills_child_that_closed_stdio_before_exiting() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let pid_file =
-        std::env::temp_dir().join(format!("fzp_prev_closed_io_{}_{}", std::process::id(), nanos));
+    let pid_file = std::env::temp_dir().join(format!(
+        "fzp_prev_closed_io_{}_{}",
+        std::process::id(),
+        nanos
+    ));
 
     let mut runner = AsyncPreviewRunner::new();
     runner.submit(PreviewRequest {

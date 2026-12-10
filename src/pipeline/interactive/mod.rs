@@ -22,8 +22,8 @@ use crate::domain::{BindAction, BindEvent, SearchConfig, WalkedBatch};
 pub use crate::domain::{InteractiveConfig, LayoutMode};
 use crate::ingest::CorpusArena;
 use crate::ports::{
-    ActionExecutor, PlanEvaluator, PreviewRunner, QueryCompiler, ResultRanker, TermEvent,
-    TermSize, TerminalBackend,
+    ActionExecutor, PlanEvaluator, PreviewRunner, QueryCompiler, ResultRanker, TermEvent, TermSize,
+    TerminalBackend,
 };
 
 use super::render::{render_frame, PreviewView, RenderView};

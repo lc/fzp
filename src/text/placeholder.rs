@@ -491,7 +491,10 @@ fn record_spec_dependencies(spec: &PlaceholderSpec, deps: &mut TemplateDependenc
     }
 }
 
-fn find_recognized_placeholder(template: &str, open_idx: usize) -> Option<(usize, PlaceholderSpec)> {
+fn find_recognized_placeholder(
+    template: &str,
+    open_idx: usize,
+) -> Option<(usize, PlaceholderSpec)> {
     let bytes = template.as_bytes();
     if open_idx >= bytes.len() || bytes[open_idx] != b'{' {
         return None;

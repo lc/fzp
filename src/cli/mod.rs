@@ -315,13 +315,8 @@ fn run_filter_default_command(
         io::Error::other("default command stdout pipe missing")
     })?;
 
-    let res = pipeline.filter_reader_streaming(
-        stdout,
-        query,
-        &opts.search,
-        opts.explicit_tiebreak,
-        sink,
-    );
+    let res =
+        pipeline.filter_reader_streaming(stdout, query, &opts.search, opts.explicit_tiebreak, sink);
     if res.is_err() {
         kill_process_group(pid);
         let _ = child.kill();

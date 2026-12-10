@@ -429,10 +429,8 @@ impl ActionExecutor for PosixActionExecutor {
             });
 
         if let Err(err) = spawn_res {
-            if let Some((mut child, stdout)) = child_slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
+            if let Some((mut child, stdout)) =
+                child_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
             {
                 drop(stdout);
                 group.reap(&mut child, true, || true);

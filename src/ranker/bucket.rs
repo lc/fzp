@@ -49,8 +49,9 @@ enum TiebreakKind {
 #[inline]
 fn classify_tiebreaks(tiebreaks: &[TiebreakCriterion]) -> TiebreakKind {
     match tiebreaks {
-        [TiebreakCriterion::Length]
-        | [TiebreakCriterion::Length, TiebreakCriterion::Index] => TiebreakKind::Length,
+        [TiebreakCriterion::Length] | [TiebreakCriterion::Length, TiebreakCriterion::Index] => {
+            TiebreakKind::Length
+        }
         [TiebreakCriterion::Pathname, TiebreakCriterion::Length]
         | [TiebreakCriterion::Pathname, TiebreakCriterion::Length, TiebreakCriterion::Index] => {
             TiebreakKind::PathnameLength
@@ -121,20 +122,29 @@ impl ChunkMeta {
 
     #[inline]
     fn combine(metas: &[Self]) -> Self {
-        combine_partition_metas(metas, Self::empty(), |m| m.core.count > 0, |out, m| {
-            out.core.merge_from(&m.core);
-            out.max_non_dir_pk = out.max_non_dir_pk.max(m.max_non_dir_pk);
-            out.max_begin = out.max_begin.max(m.max_begin);
-            out.all_end_in_bounds &= m.all_end_in_bounds;
-            out.all_match_end_zero &= m.all_match_end_zero;
-        })
+        combine_partition_metas(
+            metas,
+            Self::empty(),
+            |m| m.core.count > 0,
+            |out, m| {
+                out.core.merge_from(&m.core);
+                out.max_non_dir_pk = out.max_non_dir_pk.max(m.max_non_dir_pk);
+                out.max_begin = out.max_begin.max(m.max_begin);
+                out.all_end_in_bounds &= m.all_end_in_bounds;
+                out.all_match_end_zero &= m.all_match_end_zero;
+            },
+        )
     }
 }
 
 #[inline(always)]
 fn pathname_bucket(item: &ScoredItem, dir_b: usize) -> usize {
     let pk = pathname_tiebreak_key(item);
-    if pk == u32::MAX { dir_b } else { pk as usize }
+    if pk == u32::MAX {
+        dir_b
+    } else {
+        pk as usize
+    }
 }
 
 /// Maps an item's `End` tiebreak ratio into a coarse monotonic bin in `0..=END_QUANT_BINS`.
@@ -260,10 +270,24 @@ impl ScoreTable {
 }
 
 enum DispatchPlan {
-    Length2D { stride: usize, num_bins: usize },
-    PathnameSkewed2Pass { len_stride: usize, dir_b: usize, nb_pk: usize, num_bins: usize },
-    Begin2D { stride: usize, num_bins: usize },
-    EndQuantized { stride: usize, num_bins: usize },
+    Length2D {
+        stride: usize,
+        num_bins: usize,
+    },
+    PathnameSkewed2Pass {
+        len_stride: usize,
+        dir_b: usize,
+        nb_pk: usize,
+        num_bins: usize,
+    },
+    Begin2D {
+        stride: usize,
+        num_bins: usize,
+    },
+    EndQuantized {
+        stride: usize,
+        num_bins: usize,
+    },
     SingleScoreFallback,
     ScoreBuckets,
 }
@@ -277,18 +301,28 @@ fn select_dispatch_plan(
 ) -> DispatchPlan {
     let fits_u32 = total <= u32::MAX as usize;
     let (span, non_empty) = (scores.span, scores.non_empty);
-    let bins = |stride: usize| if span == 0 { stride } else { non_empty * stride };
+    let bins = |stride: usize| {
+        if span == 0 {
+            stride
+        } else {
+            non_empty * stride
+        }
+    };
 
     // Multi-key radix and quantized-ratio paths require `min_score > 0` so `score == 0` items
     // (pure negation `!bar` or mixed OR `foo | !bar`) preserve input order.
     if meta.core.min_score > 0 && fits_u32 {
         match kind {
             TiebreakKind::Length
-                if meta.core.is_sorted && (meta.core.max_sort_len as usize) < MAX_LENGTH_BUCKETS =>
+                if meta.core.is_sorted
+                    && (meta.core.max_sort_len as usize) < MAX_LENGTH_BUCKETS =>
             {
                 let stride = (meta.core.max_sort_len as usize) + 1;
                 if non_empty.saturating_mul(stride) <= MAX_2D_BUCKETS {
-                    return DispatchPlan::Length2D { stride, num_bins: bins(stride) };
+                    return DispatchPlan::Length2D {
+                        stride,
+                        num_bins: bins(stride),
+                    };
                 }
             }
             TiebreakKind::PathnameLength
@@ -314,13 +348,19 @@ fn select_dispatch_plan(
             {
                 let stride = (meta.max_begin as usize) + 1;
                 if non_empty.saturating_mul(stride) <= MAX_2D_BUCKETS {
-                    return DispatchPlan::Begin2D { stride, num_bins: bins(stride) };
+                    return DispatchPlan::Begin2D {
+                        stride,
+                        num_bins: bins(stride),
+                    };
                 }
             }
             // Quantized `End` split requires `match_end <= sort_len` (`all_end_in_bounds`).
             TiebreakKind::End if meta.all_end_in_bounds && non_empty <= END_QUANT_MAX_SCORES => {
                 let stride = END_QUANT_BINS + 1;
-                return DispatchPlan::EndQuantized { stride, num_bins: bins(stride) };
+                return DispatchPlan::EndQuantized {
+                    stride,
+                    num_bins: bins(stride),
+                };
             }
             _ => {}
         }
@@ -334,7 +374,11 @@ fn select_dispatch_plan(
 }
 
 #[inline]
-fn sort_zero_score_slice(items: &mut [ScoredItem], meta: &ChunkMeta, tiebreaks: &[TiebreakCriterion]) {
+fn sort_zero_score_slice(
+    items: &mut [ScoredItem],
+    meta: &ChunkMeta,
+    tiebreaks: &[TiebreakCriterion],
+) {
     if meta.all_match_end_zero {
         if !meta.core.is_sorted {
             items.sort_unstable_by_key(|x| x.item_index);
@@ -351,9 +395,15 @@ fn finish_end_quantized(
     tiebreaks: &[TiebreakCriterion],
     threads: usize,
 ) {
-    sort_buckets_lpt(items, counts, threads, || (), |b, _| {
-        b.sort_unstable_by(|a, b| compare_tiebreaks_only(a, b, tiebreaks));
-    });
+    sort_buckets_lpt(
+        items,
+        counts,
+        threads,
+        || (),
+        |b, _| {
+            b.sort_unstable_by(|a, b| compare_tiebreaks_only(a, b, tiebreaks));
+        },
+    );
 }
 
 #[inline]
@@ -489,9 +539,17 @@ fn rank_chunks_descending(
 
     match select_dispatch_plan(kind, &meta, total, &scores) {
         DispatchPlan::Length2D { stride, num_bins } => {
-            scatter_groups_2d(groups, total, &scores, stride, num_bins, |it| it.sort_len as usize).0
+            scatter_groups_2d(groups, total, &scores, stride, num_bins, |it| {
+                it.sort_len as usize
+            })
+            .0
         }
-        DispatchPlan::PathnameSkewed2Pass { len_stride, dir_b, nb_pk, num_bins } => {
+        DispatchPlan::PathnameSkewed2Pass {
+            len_stride,
+            dir_b,
+            nb_pk,
+            num_bins,
+        } => {
             let (buf1, _) =
                 scatter_groups_by_key(groups, total, len_stride, |it| it.sort_len as usize);
             let slices: Vec<&[ScoredItem]> = buf1.chunks(total.div_ceil(threads)).collect();
@@ -516,14 +574,27 @@ fn rank_chunks_descending(
         DispatchPlan::SingleScoreFallback => {
             let mut ranked = merge_groups_flat(groups, total);
             let mut scratch = Vec::new();
-            sort_equal_score_bucket(&mut ranked, tiebreaks, kind, meta.core.is_sorted, &mut scratch);
+            sort_equal_score_bucket(
+                &mut ranked,
+                tiebreaks,
+                kind,
+                meta.core.is_sorted,
+                &mut scratch,
+            );
             ranked
         }
         DispatchPlan::ScoreBuckets => {
             let mut ranked = scatter_groups_with_hists(groups, total, &scores.hists, |it| {
                 (scores.max_i64 - it.score as i64) as usize
             });
-            finish_score_buckets(&mut ranked, &scores.counts, tiebreaks, kind, meta.core.is_sorted, threads);
+            finish_score_buckets(
+                &mut ranked,
+                &scores.counts,
+                tiebreaks,
+                kind,
+                meta.core.is_sorted,
+                threads,
+            );
             ranked
         }
     }
@@ -584,7 +655,12 @@ pub(crate) fn bucket_sort_descending(items: &mut [ScoredItem], tiebreaks: &[Tieb
                 it.sort_len as usize
             });
         }
-        DispatchPlan::PathnameSkewed2Pass { len_stride, dir_b, nb_pk, num_bins } => {
+        DispatchPlan::PathnameSkewed2Pass {
+            len_stride,
+            dir_b,
+            nb_pk,
+            num_bins,
+        } => {
             // Two-pass ping-pong (`items -> buf1 -> items`) avoids a final copy.
             let buf1 = {
                 let slices: Vec<&[ScoredItem]> = items.chunks(csz).collect();
@@ -607,8 +683,15 @@ pub(crate) fn bucket_sort_descending(items: &mut [ScoredItem], tiebreaks: &[Tieb
             });
         }
         DispatchPlan::EndQuantized { stride, num_bins } => {
-            let counts =
-                scatter_in_place_2d(items, csz, threads, &scores, stride, num_bins, quantized_end_bin);
+            let counts = scatter_in_place_2d(
+                items,
+                csz,
+                threads,
+                &scores,
+                stride,
+                num_bins,
+                quantized_end_bin,
+            );
             finish_end_quantized(items, &counts, tiebreaks, threads);
         }
         DispatchPlan::SingleScoreFallback => {
@@ -624,7 +707,14 @@ pub(crate) fn bucket_sort_descending(items: &mut [ScoredItem], tiebreaks: &[Tieb
             };
             parallel_copy_from_slice(items, &scratch, threads);
             drop(scratch);
-            finish_score_buckets(items, &scores.counts, tiebreaks, kind, meta.core.is_sorted, threads);
+            finish_score_buckets(
+                items,
+                &scores.counts,
+                tiebreaks,
+                kind,
+                meta.core.is_sorted,
+                threads,
+            );
         }
     }
 }

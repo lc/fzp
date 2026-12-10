@@ -161,7 +161,11 @@ fn all_schemes_all_pattern_lengths_and_span_modes_parity() {
         "a b c !z",              // Multi-clause m == 1 guard
     ];
 
-    for scheme in [ScoreScheme::Default, ScoreScheme::Path, ScoreScheme::History] {
+    for scheme in [
+        ScoreScheme::Default,
+        ScoreScheme::Path,
+        ScoreScheme::History,
+    ] {
         for &q in &queries {
             for needs_span in [false, true] {
                 verify_batch_parity(q, &refs, scheme, needs_span);
@@ -188,7 +192,11 @@ fn skewed_width_bins_and_strict_arrival_order_preservation() {
         }
     }
     let s16_refs: Vec<&[u8]> = skew16.iter().map(|v| v.as_slice()).collect();
-    for scheme in [ScoreScheme::Default, ScoreScheme::Path, ScoreScheme::History] {
+    for scheme in [
+        ScoreScheme::Default,
+        ScoreScheme::Path,
+        ScoreScheme::History,
+    ] {
         for needs_span in [false, true] {
             verify_batch_parity("src", &s16_refs, scheme, needs_span);
         }
@@ -220,7 +228,11 @@ fn skewed_width_bins_and_strict_arrival_order_preservation() {
         }
     }
     let s8_refs: Vec<&[u8]> = skew8.iter().map(|v| v.as_slice()).collect();
-    for scheme in [ScoreScheme::Default, ScoreScheme::Path, ScoreScheme::History] {
+    for scheme in [
+        ScoreScheme::Default,
+        ScoreScheme::Path,
+        ScoreScheme::History,
+    ] {
         for needs_span in [false, true] {
             verify_batch_parity("srcmrs", &s8_refs, scheme, needs_span);
         }
@@ -244,7 +256,11 @@ fn pattern_length_over_32_uses_8lane_workspace_cleanly() {
         lines.push(s.into_bytes());
     }
     let refs: Vec<&[u8]> = lines.iter().map(|v| v.as_slice()).collect();
-    for scheme in [ScoreScheme::Default, ScoreScheme::Path, ScoreScheme::History] {
+    for scheme in [
+        ScoreScheme::Default,
+        ScoreScheme::Path,
+        ScoreScheme::History,
+    ] {
         for needs_span in [false, true] {
             verify_batch_parity(pat, &refs, scheme, needs_span);
         }
@@ -255,7 +271,9 @@ fn pattern_length_over_32_uses_8lane_workspace_cleanly() {
 fn exact_width_boundaries_repeated_chars_and_all_tail_sizes() {
     // Exercise width bin boundaries (64/65, 255/256, 512/513) and leading offsets > 255.
     let mut owned: Vec<Vec<u8>> = Vec::new();
-    for &w in &[4usize, 10, 63, 64, 65, 66, 254, 255, 256, 257, 511, 512, 513] {
+    for &w in &[
+        4usize, 10, 63, 64, 65, 66, 254, 255, 256, 257, 511, 512, 513,
+    ] {
         for &lead in &[0usize, 1, 17, 300] {
             let mut v = vec![b'z'; lead];
             let start = v.len();
@@ -284,7 +302,11 @@ fn exact_width_boundaries_repeated_chars_and_all_tail_sizes() {
         "aa", "ab", "abb", "aba", "aab", "abbb", "aabb", "abab", "aB", "aBb", "aBba", "ababa",
         "aabbb", "ababb",
     ];
-    for scheme in [ScoreScheme::Default, ScoreScheme::Path, ScoreScheme::History] {
+    for scheme in [
+        ScoreScheme::Default,
+        ScoreScheme::Path,
+        ScoreScheme::History,
+    ] {
         for &q in &queries {
             for needs_span in [false, true] {
                 verify_batch_parity(q, &refs, scheme, needs_span);

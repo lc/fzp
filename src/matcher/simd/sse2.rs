@@ -7,11 +7,7 @@ use super::{all_chunks_64_16, scan_16_with_tail, PREFIX_MASK_TBL};
 /// # Safety
 /// Caller must run on x86_64 with SSE2 (baseline on `x86_64`).
 #[inline(always)]
-unsafe fn cmp_eq_16<const CI: bool>(
-    chunk: __m128i,
-    vneedle: __m128i,
-    vcase: __m128i,
-) -> __m128i {
+unsafe fn cmp_eq_16<const CI: bool>(chunk: __m128i, vneedle: __m128i, vcase: __m128i) -> __m128i {
     if CI {
         _mm_cmpeq_epi8(_mm_or_si128(chunk, vcase), vneedle)
     } else {
@@ -32,7 +28,11 @@ unsafe fn scan_tail_16<const CI: bool>(
     vcase: __m128i,
 ) -> Option<usize> {
     scan_16_with_tail(len, i, |off| {
-        let eq = cmp_eq_16::<CI>(_mm_loadu_si128(ptr.add(off) as *const __m128i), vneedle, vcase);
+        let eq = cmp_eq_16::<CI>(
+            _mm_loadu_si128(ptr.add(off) as *const __m128i),
+            vneedle,
+            vcase,
+        );
         let mask = _mm_movemask_epi8(eq) as u32;
         (mask != 0).then_some(mask.trailing_zeros() as usize)
     })
@@ -96,7 +96,11 @@ fn rfind_byte_impl<const CI: bool>(haystack: &[u8], target: u8) -> Option<usize>
         let mut i = len;
         while i >= 16 {
             i -= 16;
-            let eq = cmp_eq_16::<CI>(_mm_loadu_si128(ptr.add(i) as *const __m128i), vneedle, vcase);
+            let eq = cmp_eq_16::<CI>(
+                _mm_loadu_si128(ptr.add(i) as *const __m128i),
+                vneedle,
+                vcase,
+            );
             let mask = _mm_movemask_epi8(eq) as u32;
             if mask != 0 {
                 return Some(i + (31 - mask.leading_zeros()) as usize);
@@ -137,7 +141,11 @@ fn find_byte_64_impl<const CI: bool>(haystack: &[u8], target: u8) -> Option<usiz
         let vcase = _mm_set1_epi8(0x20);
         let mut i = 0usize;
         while i + 64 <= len {
-            let e0 = cmp_eq_16::<CI>(_mm_loadu_si128(ptr.add(i) as *const __m128i), vneedle, vcase);
+            let e0 = cmp_eq_16::<CI>(
+                _mm_loadu_si128(ptr.add(i) as *const __m128i),
+                vneedle,
+                vcase,
+            );
             let e1 = cmp_eq_16::<CI>(
                 _mm_loadu_si128(ptr.add(i + 16) as *const __m128i),
                 vneedle,
@@ -205,8 +213,7 @@ pub(super) fn find_delim_and_ascii_16(rem: &[u8], delim: u8) -> (Option<usize>, 
             let m = _mm_movemask_epi8(e) as u32;
             if m != 0 {
                 let k = m.trailing_zeros() as usize;
-                let mask =
-                    _mm_loadu_si128(PREFIX_MASK_TBL.as_ptr().add(16 - k) as *const __m128i);
+                let mask = _mm_loadu_si128(PREFIX_MASK_TBL.as_ptr().add(16 - k) as *const __m128i);
                 or_acc = _mm_or_si128(or_acc, _mm_and_si128(c, mask));
                 return (Some(i + k), _mm_movemask_epi8(or_acc) == 0);
             }

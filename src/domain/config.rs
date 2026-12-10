@@ -94,10 +94,7 @@ impl SearchConfig {
     /// True when the zero-copy `-f` fast path can run untouched.
     #[inline]
     pub fn is_fast_filter_eligible(&self) -> bool {
-        !self.ansi
-            && !self.tac
-            && self.header_lines == 0
-            && self.field_transform.is_identity()
+        !self.ansi && !self.tac && self.header_lines == 0 && self.field_transform.is_identity()
     }
     /// Returns effective tiebreaks according to scheme defaults if not explicitly overridden.
     pub fn effective_tiebreaks(&self, explicit_tiebreak: bool) -> Vec<TiebreakCriterion> {

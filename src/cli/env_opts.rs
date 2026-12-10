@@ -102,9 +102,7 @@ fn resolve_env_fallback(
 ) -> Result<Option<String>, String> {
     match primary {
         Ok(val) => Ok(Some(val)),
-        Err(env::VarError::NotUnicode(_)) => {
-            Err(format!("{primary_name} contains invalid UTF-8"))
-        }
+        Err(env::VarError::NotUnicode(_)) => Err(format!("{primary_name} contains invalid UTF-8")),
         Err(env::VarError::NotPresent) => match fallback {
             Ok(val) => Ok(Some(val)),
             Err(env::VarError::NotPresent) => Ok(None),
@@ -164,10 +162,7 @@ mod tests {
             split_shell_words(r#"--prompt=a\ b --header="line \"1\" \\ \x""#).unwrap(),
             vec!["--prompt=a b", r#"--header=line "1" \ \x"#]
         );
-        assert_eq!(
-            split_shell_words("  \t\n  ").unwrap(),
-            Vec::<String>::new()
-        );
+        assert_eq!(split_shell_words("  \t\n  ").unwrap(), Vec::<String>::new());
         assert!(split_shell_words("--preview 'unclosed").is_err());
         assert!(split_shell_words("--preview \"unclosed").is_err());
         assert!(split_shell_words("--preview trailing\\").is_err());

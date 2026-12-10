@@ -101,7 +101,10 @@ mod sys {
         assert!(std::mem::offset_of!(Stat, st_size) == 48);
     };
 
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "riscv64")))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct Stat {
@@ -126,7 +129,10 @@ mod sys {
         __unused: [i32; 2],
     }
 
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "riscv64")))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ))]
     const _: () = {
         assert!(std::mem::size_of::<Stat>() == 128);
         assert!(std::mem::offset_of!(Stat, st_mode) == 16);
@@ -134,7 +140,10 @@ mod sys {
     };
 
     extern "C" {
-        #[cfg_attr(all(target_os = "macos", target_arch = "x86_64"), link_name = "fstat$INODE64")]
+        #[cfg_attr(
+            all(target_os = "macos", target_arch = "x86_64"),
+            link_name = "fstat$INODE64"
+        )]
         fn fstat(fd: c_int, buf: *mut Stat) -> c_int;
         fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
         pub fn mmap(

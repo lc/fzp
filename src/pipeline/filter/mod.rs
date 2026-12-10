@@ -402,7 +402,11 @@ fn is_pathname_length_tiebreak(tiebreaks: &[TiebreakCriterion]) -> bool {
     matches!(
         tiebreaks,
         [TiebreakCriterion::Pathname, TiebreakCriterion::Length]
-            | [TiebreakCriterion::Pathname, TiebreakCriterion::Length, TiebreakCriterion::Index]
+            | [
+                TiebreakCriterion::Pathname,
+                TiebreakCriterion::Length,
+                TiebreakCriterion::Index
+            ]
     )
 }
 
