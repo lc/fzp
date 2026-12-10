@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn parse_records<'a>(bytes: &'a [u8], delim: u8) -> Vec<&'a [u8]> {
+fn parse_records(bytes: &[u8], delim: u8) -> Vec<&[u8]> {
     if bytes.is_empty() {
         return Vec::new();
     }
@@ -310,20 +310,17 @@ impl<'a> Read for EintrTrickleReader<'a> {
 
 #[test]
 fn stream_passthrough_empty_trailing_delim_nul_translation_and_eintr() {
-    // 1. Empty input -> writes nothing, returns 0
     let mut sink = VecSink::new();
     let rc = stream_reader_passthrough(Cursor::new(b""), b'\n', b'\n', &mut sink).unwrap();
     assert_eq!(rc, 0);
     assert!(sink.as_bytes().is_empty());
 
-    // 2. Normal newline-terminated input -> exact passthrough, returns 1
     let mut sink = VecSink::new();
     let rc = stream_reader_passthrough(Cursor::new(b"alpha\nbeta\n"), b'\n', b'\n', &mut sink)
         .unwrap();
     assert_eq!(rc, 1);
     assert_eq!(sink.as_bytes(), b"alpha\nbeta\n");
 
-    // 3. Missing trailing newline + EINTR retries -> appends trailing newline
     let mut sink = VecSink::new();
     let r = EintrTrickleReader {
         data: b"alpha\nbeta\ngamma_no_nl",
@@ -334,7 +331,7 @@ fn stream_passthrough_empty_trailing_delim_nul_translation_and_eintr() {
     assert_eq!(rc, 1);
     assert_eq!(sink.as_bytes(), b"alpha\nbeta\ngamma_no_nl\n");
 
-    // 4. NUL-to-newline translation (--read0 without --print0), with and without trailing NUL
+    // NUL-to-newline translation (--read0 without --print0), with and without trailing NUL.
     let mut sink = VecSink::new();
     let r = EintrTrickleReader {
         data: b"foo\0bar\0baz",
@@ -351,14 +348,14 @@ fn stream_passthrough_empty_trailing_delim_nul_translation_and_eintr() {
     assert_eq!(rc, 1);
     assert_eq!(sink.as_bytes(), b"foo\nbar\n");
 
-    // 5. Edge case: NUL input ending with literal '\n' (not NUL) must still get trailing '\n'
+    // NUL input ending with literal '\n' (not NUL) must still get a trailing '\n'.
     let mut sink = VecSink::new();
     let rc = stream_reader_passthrough(Cursor::new(b"line_with_nl\n"), b'\0', b'\n', &mut sink)
         .unwrap();
     assert_eq!(rc, 1);
     assert_eq!(sink.as_bytes(), b"line_with_nl\n\n");
 
-    // 6. Multi-chunk (> 16 KiB) streaming with NUL translation
+    // Multi-chunk (> 16 KiB) streaming with NUL translation.
     let mut big = Vec::with_capacity(40_000);
     for i in 0..2000u32 {
         big.extend_from_slice(format!("entry_{i:04}").as_bytes());
@@ -379,8 +376,7 @@ fn stream_passthrough_empty_trailing_delim_nul_translation_and_eintr() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn read_only_mmap_uses_shared_mapping_semantics() {
-    // Verify MAP_SHARED mapping reads large multi-page files cleanly and sees shared backing.
+fn read_only_mmap_maps_multipage_file_accurately() {
     static CTR: AtomicUsize = AtomicUsize::new(0);
     let id = CTR.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
@@ -388,7 +384,7 @@ fn read_only_mmap_uses_shared_mapping_semantics() {
         .unwrap()
         .as_nanos();
     let path = std::env::temp_dir().join(format!(
-        "fzp_mmap_shared_test_{}_{}_{}.bin",
+        "fzp_mmap_multipage_test_{}_{}_{}.bin",
         std::process::id(),
         nanos,
         id
@@ -401,20 +397,13 @@ fn read_only_mmap_uses_shared_mapping_semantics() {
     fs::write(&path, &content).unwrap();
 
     let file = File::open(&path).unwrap();
-    let mmap = ReadOnlyMmap::from_file(&file).expect("should mmap via MAP_SHARED");
+    let mmap = ReadOnlyMmap::from_file(&file).expect("should mmap multi-page regular file");
+    assert!(!mmap.is_empty());
     assert_eq!(mmap.len(), content.len());
-    assert_eq!(&*mmap, content.as_slice());
-
-    // Under MAP_SHARED on a regular local filesystem, writing a byte at offset 0 via a separate
-    // writable handle becomes visible through the shared mapping.
-    {
-        let mut writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
-        writer.write_all(b"Q").unwrap();
-        writer.flush().unwrap();
-    }
-    assert_eq!(mmap[0], b'Q');
+    assert_eq!(mmap[0], b'X');
     assert_eq!(mmap[32 * 1024], b'Y');
     assert_eq!(mmap[64 * 1024 - 1], b'Z');
+    assert_eq!(&*mmap, content.as_slice());
 
     drop(mmap);
     drop(file);

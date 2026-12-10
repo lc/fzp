@@ -6,13 +6,15 @@
 //! - `bucket.rs`: general `--filter` ranking over `ScoredItem` using counting/radix fast paths
 //!   and parallel LPT bucket sorting.
 //! - `topk.rs`: partial histogram + 3-way partition top-K selection for interactive TUI viewports.
-//! - `scatter.rs`: shared parallel radix scatter, chunk grouping, dense score-map, and LPT helpers.
+//! - `meta.rs`: shared metadata folding, chunk grouping, counting sort, and LPT scheduling.
+//! - `scatter.rs`: shared parallel radix scatter primitives.
 //!
 //! The exact tiebreak comparators below (`pathname_tiebreak_key`, `compare_tiebreaks_only`, and
 //! `compare_scored_items`) serve as the single reference ordering shared by all rankers.
 
 pub mod bucket;
 pub mod compact;
+mod meta;
 mod scatter;
 pub mod topk;
 
@@ -100,6 +102,37 @@ pub fn compare_scored_items(
         Ordering::Equal => compare_tiebreaks_only(a, b, tiebreaks),
         ord => ord,
     }
+}
+
+#[cfg(test)]
+pub(super) struct TestRng(pub(super) u64);
+
+#[cfg(test)]
+impl TestRng {
+    pub(super) fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    pub(super) fn range(&mut self, hi: usize) -> usize {
+        (self.next() as usize) % hi
+    }
+}
+
+#[cfg(test)]
+pub(super) fn chunkify_with_empties<T: Clone>(items: &[T], num_chunks: usize) -> Vec<Vec<T>> {
+    if items.is_empty() {
+        return vec![Vec::new(); num_chunks];
+    }
+    let csz = items.len().div_ceil(num_chunks.max(1));
+    let mut out: Vec<Vec<T>> = items.chunks(csz).map(|c| c.to_vec()).collect();
+    out.insert(0, Vec::new());
+    out.push(Vec::new());
+    out
 }
 
 #[cfg(test)]

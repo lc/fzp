@@ -1,46 +1,6 @@
 use std::io;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TermSize {
-    pub cols: u16,
-    pub rows: u16,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyCode {
-    Char(char),
-    Enter,
-    Esc,
-    Backspace,
-    Delete,
-    Tab,
-    BackTab,
-    Up,
-    Down,
-    Left,
-    Right,
-    Home,
-    End,
-    PageUp,
-    PageDown,
-    CtrlC,
-    CtrlD,
-    CtrlG,
-    CtrlJ,
-    CtrlK,
-    CtrlN,
-    CtrlP,
-    CtrlU,
-    CtrlW,
-    CtrlA,
-    CtrlE,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TermEvent {
-    Key(KeyCode),
-    Resize(TermSize),
-}
+pub use crate::domain::{KeyCode, ScreenMode, TermEvent, TermSize};
 
 /// Raw terminal I/O interface (implemented by `RawTtyBackend` and `MockTerminalBackend`).
 pub trait TerminalBackend {
@@ -50,4 +10,32 @@ pub trait TerminalBackend {
     /// Poll for a terminal event up to `timeout_ms` milliseconds.
     fn poll_event(&mut self, timeout_ms: i32) -> io::Result<Option<TermEvent>>;
     fn write_frame(&mut self, frame: &[u8]) -> io::Result<()>;
+
+    /// Selects alternate full-screen vs inline `--height` presentation before entering raw mode.
+    fn set_screen_mode(&mut self, _mode: ScreenMode) {}
+
+    /// 1-based terminal row where the TUI frame begins (`1` in alternate screen mode).
+    fn inline_origin_row(&self) -> u16 {
+        1
+    }
+
+    /// Number of rows allocated to the TUI frame (`size().rows` in alternate screen mode).
+    fn effective_rows(&self) -> u16 {
+        self.size().rows
+    }
+
+    /// Updates the allocated height for adaptive `--height=~N` mode.
+    fn set_adaptive_rows(&mut self, _rows: u16) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Temporarily restores cooked terminal state before running a foreground `execute(...)` command.
+    fn suspend_for_command(&mut self) -> io::Result<()> {
+        self.leave_raw_mode()
+    }
+
+    /// Re-enters raw TUI state after a foreground `execute(...)` command finishes.
+    fn resume_after_command(&mut self) -> io::Result<()> {
+        self.enter_raw_mode()
+    }
 }

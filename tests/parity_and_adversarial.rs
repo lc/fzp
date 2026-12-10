@@ -65,7 +65,7 @@ fn simd_find_byte_or_non_ascii_matches_reference_all_lengths_and_lanes() {
             if pos < len {
                 buf[pos] = b'Z';
             }
-            for &needle in &[b'z', b'Z', b'.', b'0', b'q'] {
+            for &needle in b"zZ.0q" {
                 for &cs in &[false, true] {
                     for &check_na in &[false, true] {
                         assert_eq!(
@@ -103,7 +103,7 @@ fn trimmed_char_len_handles_ascii_whitespace_and_multibyte_utf8() {
     assert_eq!(trimmed_char_len(b"   \t  "), 0);
     assert_eq!(trimmed_char_len(b"  abc  "), 3);
     assert_eq!(trimmed_char_len(b"src/main.rs"), 11);
-    // 4-byte UTF-8 math italic pi (`\xf0\x9d\x9c\x8b`) + "thon" = 5 chars (8 bytes)
+    // "/a/" (3B) + 4-byte UTF-8 math italic pi (`\xf0\x9d\x9c\x8b`) + "thon" (4B) = 11 bytes, 8 chars.
     let pi_thon = "/a/\u{1D70B}thon".as_bytes();
     assert_eq!(pi_thon.len(), 11);
     assert_eq!(trimmed_char_len(pi_thon), 8);
@@ -372,7 +372,6 @@ fn interactive_controller_streaming_and_abort() {
         .unwrap();
     assert_eq!(out, InteractiveOutcome::Selected(vec![b"beta/two.rs".to_vec()]));
 
-    // Esc aborts cleanly
     let mut mock_esc = MockTerminalBackend::new(80, 20, [TermEvent::Key(KeyCode::Esc)]);
     let out_esc = ctrl
         .run_static(
@@ -392,6 +391,8 @@ struct MockFsReader {
     handles: Mutex<HashMap<i64, (String, bool)>>,
     next_id: AtomicUsize,
     dirs_opened: AtomicUsize,
+    cur_open: AtomicUsize,
+    max_open: AtomicUsize,
 }
 
 impl MockFsReader {
@@ -401,6 +402,8 @@ impl MockFsReader {
             handles: Mutex::new(HashMap::new()),
             next_id: AtomicUsize::new(1),
             dirs_opened: AtomicUsize::new(0),
+            cur_open: AtomicUsize::new(0),
+            max_open: AtomicUsize::new(0),
         }
     }
 }
@@ -412,6 +415,8 @@ impl OsDirReader for MockFsReader {
             return None;
         }
         self.dirs_opened.fetch_add(1, Ordering::Relaxed);
+        let cur = self.cur_open.fetch_add(1, Ordering::AcqRel) + 1;
+        self.max_open.fetch_max(cur, Ordering::AcqRel);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) as i64;
         self.handles.lock().unwrap().insert(id, (p, false));
         Some(DirHandle(id))
@@ -432,7 +437,9 @@ impl OsDirReader for MockFsReader {
     }
 
     fn close_dir(&self, handle: DirHandle) {
-        self.handles.lock().unwrap().remove(&handle.0);
+        if self.handles.lock().unwrap().remove(&handle.0).is_some() {
+            self.cur_open.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     fn read_dir_batch(
@@ -493,7 +500,7 @@ impl OsDirReader for MockFsReader {
 }
 
 #[test]
-fn dip_filter_filesystem_prunes_dead_subtrees_on_mock_os_reader() {
+fn filter_filesystem_prunes_dead_subtrees_and_respects_fd_budget() {
     let mut tree = HashMap::new();
     tree.insert(
         ".".into(),
@@ -545,6 +552,15 @@ fn dip_filter_filesystem_prunes_dead_subtrees_on_mock_os_reader() {
         2,
         "prefix pruner must skip opening vendor/ and secret/ entirely"
     );
+    assert_eq!(
+        mock_fs.cur_open.load(Ordering::Acquire),
+        0,
+        "all opened directory handles must be closed"
+    );
+    assert!(
+        mock_fs.max_open.load(Ordering::Acquire) <= mock_fs.fd_depth_budget(2) * 2,
+        "concurrent open directory handles exceeded FD budget"
+    );
 }
 
 #[test]
@@ -588,7 +604,7 @@ fn cli_flag_parser_covers_fzf_flags_and_rejects_invalid() {
 }
 
 #[test]
-fn real_filesystem_symlink_cycle_and_fzf_parity_integration() {
+fn real_filesystem_symlink_cycle_and_skip_dirs() {
     let unique = format!(
         "fzp_integ_{}_{}",
         std::process::id(),
@@ -605,8 +621,8 @@ fn real_filesystem_symlink_cycle_and_fzf_parity_integration() {
     std::fs::write(root.join("skipme/inner/hidden.rs"), b"").unwrap();
     #[cfg(unix)]
     {
-        // Create an adversarial symlink loop: src/nested/loop -> ../../src
-        let _ = std::os::unix::fs::symlink(root.join("src"), root.join("src/nested/loop"));
+        // Symlink cycle: src/nested/loop -> <root>/src
+        std::os::unix::fs::symlink(root.join("src"), root.join("src/nested/loop")).unwrap();
     }
 
     let pipe = make_pipeline();
@@ -631,13 +647,11 @@ fn real_filesystem_symlink_cycle_and_fzf_parity_integration() {
     assert!(out.contains("caf\u{00e9}.rs"), "got: {out}");
     assert!(!out.contains("skipme"));
 
-    // Clean up
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn differential_parity_against_installed_fzf_binary() {
-    // Only run if system `fzf` is available in PATH
     let fzf_ok = std::process::Command::new("fzf")
         .arg("--version")
         .output()
@@ -677,8 +691,8 @@ fn differential_parity_against_installed_fzf_binary() {
         "/s1111111111111/isrc",
         "/s11111111111111/isrc",
         "/s11111111111111/isxrc",
-        "/Users/coders/Documents/dev/weather/dist/server/_next/static/isr-cache-DG5Ckc2x.js",
-        "/Users/coders/Documents/dev/boring/competition/raptor/ghostpdl/libpng/ci/.shellcheckrc",
+        "/srv/repo/Workspace/archive/weather/dist/server/_next/static/isr-cache-DG5Ckc2x.js",
+        "/srv/repo/Workspace/archive/boring/competition/raptor/ghostpdl/libpng/ci/.shellcheckrc",
     ];
     let input = format!("{}\n", corpus_lines.join("\n"));
     let fzp_bin = PathBuf::from(env!("CARGO_BIN_EXE_fzp"));
@@ -767,12 +781,12 @@ fn streaming_pipe_handles_fragmented_utf8_eintr_errors_recycling_and_matches_cor
     impl<'a> Read for FragmentedEintrReader<'a> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.step += 1;
-            if self.step % 7 == 0 {
+            if self.step.is_multiple_of(7) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "synthetic EINTR"));
             }
             if let Some(limit) = self.fail_at {
                 if self.pos >= limit {
-                    return Err(io::Error::new(io::ErrorKind::Other, "synthetic read failure"));
+                    return Err(io::Error::other("synthetic read failure"));
                 }
             }
             if self.pos >= self.data.len() {
@@ -891,3 +905,324 @@ fn pipelined_wave_emit_cancels_cleanly_on_broken_pipe_without_deadlock() {
     assert_eq!(res.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
 }
 
+
+#[test]
+fn differential_ansi_field_and_tac_parity_against_installed_fzf() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let fzf_ok = Command::new("fzf")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !fzf_ok {
+        return;
+    }
+
+    let fzp_bin = PathBuf::from(env!("CARGO_BIN_EXE_fzp"));
+    let corpus = b"\x1b[1;34mHDR_COL1:HDR_COL2:HDR_COL3\x1b[0m\n\
+\x1b[31malpha\x1b[0m:\x1b[32mbeta\x1b[0m:gamma\n\
+one:two:three\n\
+\x1b[38;5;208mfoo\x1b[0m:bar:baz\n\
+zzzzzzzzzz:ab:end\n\
+x:abcd:end\n\
+  lead_ws   mid_tok   tail_tok  \n\
+src/main.rs:42:fn main() {}\n\
+src/lib.rs:10:pub mod cli;\n\
+tests/test.rs:99:assert_eq!(1, 1);\n\
+a1\n\
+a2\n\
+a3\n";
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "fzp_cli_diff_{}_{}.txt",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(&tmp_path, corpus).unwrap();
+
+    let cases: &[(&[&str], Option<&str>)] = &[
+        (&["--ansi", "-f", "alpha"], None),
+        (&["--ansi", "-f", "31m"], None),
+        (&["--ansi", "-f", ""], None),
+        (&["--ansi", "--header-lines=1", "--tac", "-f", ""], None),
+        (&["-d", ":", "--nth=2", "-f", "beta"], None),
+        (&["-d", ":", "--nth=2", "-f", ":"], None),
+        (&["-d", ":", "--nth=1,3", "-f", "alpha gamma"], None),
+        (&["-d", ":", "--nth=1,3", "-f", "ag"], None),
+        (&["-d", ":", "--nth=1..2", "-f", "a:b"], None),
+        (&["-d", ":", "--nth=2..", "-f", "a", "--tiebreak=length"], None),
+        (&["-d", ":", "--with-nth=2", "-f", "a", "--tiebreak=length"], None),
+        (&["-d", ":", "--with-nth=3,1", "-f", "beta"], None),
+        (&["-d", ":", "--with-nth=3,1", "--nth=1", "-f", "gamma"], None),
+        (&["--ansi", "-d", ":", "--with-nth=2..", "--nth=1", "--tac", "-f", "a"], None),
+        (&["--ansi", "-d", ":", "--nth=2", "-f", "beta"], None),
+        (&["--nth=2", "-f", "mid"], None),
+        (&["-d", "[/:]", "--nth=2", "-f", "main"], None),
+        (&["--tac", "-f", ""], None),
+        (&["--tac", "--tiebreak=index", "-f", "a"], None),
+        (&["--header-lines=1", "-f", ""], None),
+        (&["--header-lines=1", "--tac", "-f", ""], None),
+        (&["--header-lines=99", "--tac", "-f", ""], None),
+        (&["--print-query", "-f", "main"], None),
+        (&["--print-query", "-f", "zzzz_no_match"], None),
+        (&["--print-query", "--print0", "-f", "main"], None),
+        (&["-f", "ALPHA"], Some("-i --ansi")),
+        (&["+i", "-f", "ALPHA"], Some("-i --ansi")),
+    ];
+
+    for &(args, env_opts) in cases {
+        for use_mmap in [false, true] {
+            let mut f_cmd = Command::new("fzf");
+            f_cmd.args(args).env_remove("FZF_DEFAULT_OPTS").env_remove("FZP_DEFAULT_OPTS");
+            let mut r_cmd = Command::new(&fzp_bin);
+            r_cmd.args(args).env_remove("FZF_DEFAULT_OPTS").env_remove("FZP_DEFAULT_OPTS");
+            if let Some(eo) = env_opts {
+                f_cmd.env("FZF_DEFAULT_OPTS", eo);
+                r_cmd.env("FZF_DEFAULT_OPTS", eo);
+            }
+
+            let (f_out, r_out) = if use_mmap {
+                let f1 = std::fs::File::open(&tmp_path).unwrap();
+                let f2 = std::fs::File::open(&tmp_path).unwrap();
+                (
+                    f_cmd.stdin(Stdio::from(f1)).output().unwrap(),
+                    r_cmd.stdin(Stdio::from(f2)).output().unwrap(),
+                )
+            } else {
+                let mut fc = f_cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+                fc.stdin.as_mut().unwrap().write_all(corpus).unwrap();
+                let mut rc = r_cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+                rc.stdin.as_mut().unwrap().write_all(corpus).unwrap();
+                (fc.wait_with_output().unwrap(), rc.wait_with_output().unwrap())
+            };
+
+            assert_eq!(
+                r_out.status.code(),
+                f_out.status.code(),
+                "exit code mismatch use_mmap={use_mmap} args={args:?} env={env_opts:?}"
+            );
+            assert_eq!(
+                r_out.stdout, f_out.stdout,
+                "stdout mismatch use_mmap={use_mmap} args={args:?} env={env_opts:?}"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_file(&tmp_path);
+}
+
+#[test]
+fn interactive_preview_bind_expect_header_tac_and_inline_height() {
+    use fzp::cli::parse_args;
+    use fzp::domain::ScreenMode;
+    use fzp::ports::{KeyCode, PreviewSnapshot, TermEvent};
+    use fzp::process::{MockActionExecutor, MockPreviewRunner, RecordedAction};
+
+    let opts = parse_args([
+        "--height=50%",
+        "--min-height=4",
+        "--border=rounded",
+        "--layout=reverse",
+        "--ansi",
+        "--tac",
+        "--header=COL_HEADER",
+        "--header-lines=1",
+        "--print-query",
+        "--preview=echo {}",
+        "--preview-window=right:40%:wrap",
+        "--expect=ctrl-v",
+        "--bind=ctrl-y:execute-silent(copy {}),ctrl-e:execute(edit {}),ctrl-t:toggle-preview,change:reload(gen {q})",
+    ])
+    .unwrap();
+
+    assert_eq!(opts.search.header_lines, 1);
+    assert!(opts.search.tac);
+    assert!(opts.search.ansi);
+    assert!(opts.search.print_query);
+
+    let executor = Arc::new(MockActionExecutor::new());
+    // When user types 'r', `change:reload(gen {q})` delivers a fresh batch (including 1 header line).
+    let mut reload_batch = WalkedBatch::with_capacity(128, 4);
+    for line in [b"RELOAD_HDR".as_slice(), b"rel_alpha", b"rel_beta"] {
+        let off = reload_batch.slab.len() as u32;
+        reload_batch.slab.extend_from_slice(line);
+        reload_batch.spans.push((off, line.len() as u32));
+    }
+    executor.push_reload_batches(vec![reload_batch]);
+
+    let preview = MockPreviewRunner::with_snapshots([
+        PreviewSnapshot {
+            generation: 1,
+            lines: vec![b"preview line 1".to_vec(), b"preview line 2".to_vec()],
+            running: false,
+        },
+        PreviewSnapshot {
+            generation: 2,
+            lines: vec![b"reloaded preview".to_vec()],
+            running: false,
+        },
+    ]);
+
+    let mut ctrl = InteractiveController::new(
+        Arc::new(FzfQueryCompiler),
+        Arc::new(FzfV2Evaluator),
+        Arc::new(TopKRanker),
+    )
+    .with_preview_runner(Box::new(preview))
+    .with_action_executor(Arc::clone(&executor) as Arc<dyn fzp::ports::ActionExecutor>);
+
+    // Initial corpus: line 0 is pinned header; lines 1..3 reversed by --tac -> "gamma" is first.
+    let arena = CorpusArena::from_bytes(
+        b"PINNED_HDR\n\x1b[31malpha\x1b[0m\n\x1b[32mgamma\x1b[0m\n".to_vec(),
+    );
+
+    let mut tty = MockTerminalBackend::new(
+        80,
+        20,
+        vec![
+            TermEvent::Key(KeyCode::CtrlY), // execute-silent(copy 'gamma')
+            TermEvent::Key(KeyCode::CtrlE), // execute(edit 'gamma') -> suspend/resume
+            TermEvent::Key(KeyCode::CtrlT), // toggle-preview off
+            TermEvent::Key(KeyCode::CtrlT), // toggle-preview back on
+            TermEvent::Key(KeyCode::Char('r')), // triggers change:reload(gen 'r')
+            TermEvent::Key(KeyCode::CtrlV), // --expect accepts top reloaded item ("rel_beta" under --tac)
+        ],
+    );
+
+    let outcome = ctrl
+        .run_static(&mut tty, arena, &opts.search, &opts.interactive)
+        .unwrap();
+
+    assert_eq!(
+        tty.screen_mode,
+        ScreenMode::Inline {
+            max_rows: 10,
+            min_rows: 4,
+            adaptive: false,
+        }
+    );
+    assert_eq!(tty.suspend_count, 1);
+    assert_eq!(tty.resume_count, 1);
+
+    let actions = executor.recorded_actions();
+    assert_eq!(actions[0], RecordedAction::Silent("copy 'gamma'".to_string()));
+    assert_eq!(actions[1], RecordedAction::Foreground("edit 'gamma'".to_string()));
+    assert_eq!(
+        actions[2],
+        RecordedAction::Reload {
+            cmd: "gen 'r'".to_string(),
+            delimiter: b'\n',
+        }
+    );
+
+    assert_eq!(ctrl.last_query, "r");
+    assert_eq!(ctrl.last_expect_key.as_deref(), Some("ctrl-v"));
+    // Under --tac, "rel_beta" comes before "rel_alpha" (RELOAD_HDR was pinned as header line).
+    assert_eq!(outcome, InteractiveOutcome::Selected(vec![b"rel_beta".to_vec()]));
+
+    // Verify outer border, static/pinned headers, scripted preview content, and CtrlT toggle-off.
+    let decoded_frames: Vec<String> = tty
+        .frames
+        .iter()
+        .map(|f| String::from_utf8_lossy(f).into_owned())
+        .collect();
+    assert!(
+        decoded_frames.len() >= 4,
+        "expected frames across initial render and toggle-preview, got {}",
+        decoded_frames.len()
+    );
+    assert!(decoded_frames[0].contains("╭"));
+    assert!(decoded_frames[0].contains("COL_HEADER"));
+    assert!(decoded_frames[0].contains("PINNED_HDR"));
+    assert!(
+        decoded_frames[0].contains("preview line 1"),
+        "initial frame must render scripted preview content"
+    );
+    assert!(
+        !decoded_frames[3].contains("preview line 1"),
+        "frame after CtrlT toggle-preview must hide preview content"
+    );
+}
+
+#[test]
+fn interactive_streaming_pipe_via_spawn_reader_stream() {
+    use fzp::ingest::spawn_reader_stream;
+    use fzp::ports::{KeyCode, TermEvent};
+    use std::io::Cursor;
+    use std::sync::atomic::AtomicBool;
+
+    let data = b"first/alpha.rs\nsecond/beta.rs\nthird/main.rs\n".to_vec();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (rx, handle) = spawn_reader_stream(Cursor::new(data), b'\n', Arc::clone(&cancel));
+
+    let mut ctrl = InteractiveController::new(
+        Arc::new(FzfQueryCompiler),
+        Arc::new(FzfV2Evaluator),
+        Arc::new(TopKRanker),
+    );
+    let mut tty = MockTerminalBackend::new(
+        80,
+        20,
+        vec![
+            TermEvent::Key(KeyCode::Char('b')),
+            TermEvent::Key(KeyCode::Char('e')),
+            TermEvent::Key(KeyCode::Char('t')),
+            TermEvent::Key(KeyCode::Enter),
+        ],
+    );
+
+    let outcome = ctrl
+        .run_streaming(
+            &mut tty,
+            rx,
+            cancel,
+            &SearchConfig::default(),
+            &InteractiveConfig::default(),
+        )
+        .unwrap();
+    handle.join().expect("reader stream thread panicked");
+
+    assert_eq!(
+        outcome,
+        InteractiveOutcome::Selected(vec![b"second/beta.rs".to_vec()])
+    );
+}
+
+#[test]
+fn shell_integration_scripts_emit_valid_zsh_bash_fish() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let fzp_bin = PathBuf::from(env!("CARGO_BIN_EXE_fzp"));
+    for (flag, shell) in [
+        ("--zsh", Some("zsh")),
+        ("--bash", Some("bash")),
+        ("--fish", Some("fish")),
+    ] {
+        let out = Command::new(&fzp_bin).arg(flag).output().unwrap();
+        assert!(out.status.success(), "{flag} failed");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("fzp"), "{flag} script should reference fzp");
+        if let Some(sh) = shell {
+            if let Ok(mut child) = Command::new(sh)
+                .arg("-n")
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                child.stdin.as_mut().unwrap().write_all(text.as_bytes()).unwrap();
+                let chk = child.wait_with_output().unwrap();
+                assert!(
+                    chk.status.success(),
+                    "{sh} -n rejected {flag}: {}",
+                    String::from_utf8_lossy(&chk.stderr)
+                );
+            }
+        }
+    }
+}

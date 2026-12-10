@@ -112,7 +112,7 @@ impl FzfQueryCompiler {
         }
 
         if prefix && s == "$" {
-            // `^$` matches empty/whitespace lines or is skipped when empty in fzf extended mode
+            // `fzf` skips bare `^$` in extended-search mode.
             return None;
         }
         if s.len() > 1 && s.ends_with('$') {
@@ -314,7 +314,6 @@ impl QueryCompiler for FzfQueryCompiler {
         let forward = config.is_forward();
         if query.is_empty() {
             return QueryPlan {
-                raw_query: String::new(),
                 clauses: Vec::new(),
                 literal: config.literal,
                 forward,
@@ -332,7 +331,6 @@ impl QueryCompiler for FzfQueryCompiler {
                 clauses.push(OrClause { terms: vec![term] });
             }
             return QueryPlan {
-                raw_query: query.to_string(),
                 clauses,
                 literal: config.literal,
                 forward,
@@ -342,7 +340,6 @@ impl QueryCompiler for FzfQueryCompiler {
         let tokens = tokenize_extended(query);
         if tokens.is_empty() {
             return QueryPlan {
-                raw_query: query.to_string(),
                 clauses: Vec::new(),
                 literal: config.literal,
                 forward,
@@ -361,7 +358,6 @@ impl QueryCompiler for FzfQueryCompiler {
                 clauses.push(OrClause { terms: vec![term] });
             }
             return QueryPlan {
-                raw_query: query.to_string(),
                 clauses,
                 literal: config.literal,
                 forward,
@@ -394,7 +390,6 @@ impl QueryCompiler for FzfQueryCompiler {
         }
 
         QueryPlan {
-            raw_query: query.to_string(),
             clauses,
             literal: config.literal,
             forward,

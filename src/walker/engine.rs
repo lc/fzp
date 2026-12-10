@@ -1,193 +1,14 @@
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
+pub use crate::domain::WalkedBatch;
 use crate::domain::{DirEntryKind, WalkerConfig};
-use crate::ports::{DirBatchStatus, DirHandle, OsDirReader, PrefixDecision, PrefixPruner, PrefixState};
+use crate::ports::{
+    DirBatchStatus, DirHandle, OsDirReader, PrefixDecision, PrefixPruner, PrefixState,
+};
 
-/// Default slab flush threshold in `walk_collect` (4 MiB per slab).
-const COLLECT_SLAB_FLUSH_BYTES: usize = 4 * 1024 * 1024;
-/// Default byte flush threshold in `walk_streaming` (256 KiB per batch).
-const STREAM_SLAB_FLUSH_BYTES: usize = 256 * 1024;
-/// Initial per-slab capacity for `walk_collect`.
-const COLLECT_SLAB_INIT_CAP: usize = 256 * 1024;
-/// Initial per-slab capacity for `walk_streaming`.
-const STREAM_SLAB_INIT_CAP: usize = 64 * 1024;
-
-/// Contiguous byte slab and `(offset, len)` span table for a batch of walked paths.
-/// Each `(offset, len)` pair in `spans` addresses `&slab[offset..offset + len]`.
-#[derive(Debug, Default)]
-pub struct WalkedBatch {
-    pub slab: Vec<u8>,
-    pub spans: Vec<(u32, u32)>,
-}
-
-impl WalkedBatch {
-    #[inline]
-    pub fn with_capacity(slab_cap: usize, span_cap: usize) -> Self {
-        Self {
-            slab: Vec::with_capacity(slab_cap),
-            spans: Vec::with_capacity(span_cap),
-        }
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.spans.is_empty()
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.spans.len()
-    }
-
-    #[inline]
-    pub fn get(&self, index: usize) -> &[u8] {
-        let (off, len) = self.spans[index];
-        let start = off as usize;
-        &self.slab[start..start + len as usize]
-    }
-}
-
-/// Cache-line padded (128-byte aligned for Apple Silicon M-series & x86_64)
-/// atomic counter to eliminate false sharing between worker threads.
-#[repr(align(128))]
-struct PaddedAtomicUsize(AtomicUsize);
-
-impl PaddedAtomicUsize {
-    #[inline]
-    fn new(v: usize) -> Self {
-        Self(AtomicUsize::new(v))
-    }
-
-    #[inline]
-    fn load(&self, ord: Ordering) -> usize {
-        self.0.load(ord)
-    }
-
-    #[inline]
-    fn store(&self, v: usize, ord: Ordering) {
-        self.0.store(v, ord);
-    }
-
-    #[inline]
-    fn fetch_add(&self, v: usize, ord: Ordering) -> usize {
-        self.0.fetch_add(v, ord)
-    }
-
-    #[inline]
-    fn fetch_sub(&self, v: usize, ord: Ordering) -> usize {
-        self.0.fetch_sub(v, ord)
-    }
-}
-
-struct WorkItem {
-    prefix: Vec<u8>,
-    state: PrefixState,
-    ancestors: Vec<(u64, u64)>,
-    statted_prefix_len: usize,
-    depth: usize,
-    is_root: bool,
-    emit_root_dir: bool,
-}
-
-struct QueueState {
-    queue: VecDeque<WorkItem>,
-    in_flight: usize,
-}
-
-struct WorkStealCoord {
-    state: Mutex<QueueState>,
-    cvar: Condvar,
-    idle_workers: PaddedAtomicUsize,
-    queue_len: PaddedAtomicUsize,
-}
-
-impl WorkStealCoord {
-    fn new(initial: Vec<WorkItem>) -> Self {
-        let count = initial.len();
-        Self {
-            state: Mutex::new(QueueState {
-                queue: VecDeque::from(initial),
-                in_flight: count,
-            }),
-            cvar: Condvar::new(),
-            idle_workers: PaddedAtomicUsize::new(0),
-            queue_len: PaddedAtomicUsize::new(count),
-        }
-    }
-
-    fn push_batch(&self, items: Vec<WorkItem>) {
-        let added = items.len();
-        if added == 0 {
-            return;
-        }
-        {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            for item in items {
-                guard.queue.push_back(item);
-            }
-            guard.in_flight += added;
-            self.queue_len.store(guard.queue.len(), Ordering::Relaxed);
-        }
-        if added == 1 {
-            self.cvar.notify_one();
-        } else {
-            self.cvar.notify_all();
-        }
-    }
-
-    fn finish_one(&self) {
-        let all_done = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.in_flight = guard.in_flight.saturating_sub(1);
-            guard.in_flight == 0
-        };
-        if all_done {
-            self.cvar.notify_all();
-        }
-    }
-
-    fn pop_or_wait(&self, cancel: Option<&AtomicBool>) -> Option<WorkItem> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut counted_idle = false;
-        loop {
-            if is_cancelled(cancel) {
-                if counted_idle {
-                    self.idle_workers.fetch_sub(1, Ordering::Relaxed);
-                }
-                return None;
-            }
-            if let Some(item) = guard.queue.pop_front() {
-                self.queue_len.store(guard.queue.len(), Ordering::Relaxed);
-                if counted_idle {
-                    self.idle_workers.fetch_sub(1, Ordering::Relaxed);
-                }
-                return Some(item);
-            }
-            if guard.in_flight == 0 {
-                if counted_idle {
-                    self.idle_workers.fetch_sub(1, Ordering::Relaxed);
-                }
-                return None;
-            }
-            if !counted_idle {
-                self.idle_workers.fetch_add(1, Ordering::Relaxed);
-                counted_idle = true;
-            }
-            if cancel.is_some() {
-                let (next_guard, _) = self
-                    .cvar
-                    .wait_timeout(guard, Duration::from_millis(2))
-                    .unwrap_or_else(|e| e.into_inner());
-                guard = next_guard;
-            } else {
-                guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
-            }
-        }
-    }
-}
+use super::emit::BatchEmitter;
+use super::queue::{is_cancelled, WorkItem, WorkStealCoord};
 
 struct ChildEntry {
     name_start: u32,
@@ -195,132 +16,6 @@ struct ChildEntry {
     state: PrefixState,
     /// `Some((dev, ino))` iff this child is a followed symlink pointing to a directory.
     symlink_id: Option<(u64, u64)>,
-}
-
-enum EmitMode<'a> {
-    Collect {
-        completed: &'a mut Vec<WalkedBatch>,
-    },
-    Stream {
-        batch_size: usize,
-        on_batch: &'a (dyn Fn(WalkedBatch) + Send + Sync),
-    },
-}
-
-struct BatchEmitter<'a> {
-    current: WalkedBatch,
-    max_slab_bytes: usize,
-    init_slab_cap: usize,
-    init_span_cap: usize,
-    mode: EmitMode<'a>,
-}
-
-impl<'a> BatchEmitter<'a> {
-    fn for_collect(completed: &'a mut Vec<WalkedBatch>) -> Self {
-        Self {
-            current: WalkedBatch::with_capacity(COLLECT_SLAB_INIT_CAP, 4096),
-            max_slab_bytes: COLLECT_SLAB_FLUSH_BYTES,
-            init_slab_cap: COLLECT_SLAB_INIT_CAP,
-            init_span_cap: 4096,
-            mode: EmitMode::Collect { completed },
-        }
-    }
-
-    fn for_stream(
-        batch_size: usize,
-        on_batch: &'a (dyn Fn(WalkedBatch) + Send + Sync),
-    ) -> Self {
-        let batch_size = batch_size.max(1);
-        let init_span_cap = batch_size.min(4096);
-        Self {
-            current: WalkedBatch::with_capacity(STREAM_SLAB_INIT_CAP, init_span_cap),
-            max_slab_bytes: STREAM_SLAB_FLUSH_BYTES,
-            init_slab_cap: STREAM_SLAB_INIT_CAP,
-            init_span_cap,
-            mode: EmitMode::Stream {
-                batch_size,
-                on_batch,
-            },
-        }
-    }
-
-    #[inline]
-    fn ensure_room(&mut self, add_len: usize) {
-        let cur_len = self.current.slab.len();
-        if !self.current.is_empty()
-            && (cur_len.saturating_add(add_len) > self.max_slab_bytes
-                || cur_len.saturating_add(add_len) > u32::MAX as usize)
-        {
-            self.flush();
-        }
-    }
-
-    #[inline]
-    fn maybe_flush_after_push(&mut self) {
-        if let EmitMode::Stream { batch_size, .. } = self.mode {
-            if self.current.spans.len() >= batch_size
-                || self.current.slab.len() >= self.max_slab_bytes
-            {
-                self.flush();
-            }
-        } else if self.current.slab.len() >= self.max_slab_bytes {
-            self.flush();
-        }
-    }
-
-    #[inline]
-    fn push_one(&mut self, full: &[u8]) {
-        let len = full.len();
-        if len > u32::MAX as usize {
-            return;
-        }
-        self.ensure_room(len);
-        let off = self.current.slab.len() as u32;
-        self.current.slab.extend_from_slice(full);
-        self.current.spans.push((off, len as u32));
-        self.maybe_flush_after_push();
-    }
-
-    #[inline]
-    fn push_file(&mut self, prefix: &[u8], name: &[u8]) {
-        let total_len = prefix.len().saturating_add(name.len());
-        if total_len > u32::MAX as usize {
-            return;
-        }
-        self.ensure_room(total_len);
-        let off = self.current.slab.len() as u32;
-        self.current.slab.extend_from_slice(prefix);
-        self.current.slab.extend_from_slice(name);
-        self.current.spans.push((off, total_len as u32));
-        self.maybe_flush_after_push();
-    }
-
-    #[inline]
-    fn push_dir(&mut self, prefix: &[u8], name: &[u8]) {
-        let total_len = prefix.len().saturating_add(name.len()).saturating_add(1);
-        if total_len > u32::MAX as usize {
-            return;
-        }
-        self.ensure_room(total_len);
-        let off = self.current.slab.len() as u32;
-        self.current.slab.extend_from_slice(prefix);
-        self.current.slab.extend_from_slice(name);
-        self.current.slab.push(b'/');
-        self.current.spans.push((off, total_len as u32));
-        self.maybe_flush_after_push();
-    }
-
-    fn flush(&mut self) {
-        if self.current.is_empty() {
-            return;
-        }
-        let next = WalkedBatch::with_capacity(self.init_slab_cap, self.init_span_cap);
-        let batch = std::mem::replace(&mut self.current, next);
-        match &mut self.mode {
-            EmitMode::Collect { completed } => completed.push(batch),
-            EmitMode::Stream { on_batch, .. } => on_batch(batch),
-        }
-    }
 }
 
 struct WalkEnv<'a> {
@@ -354,17 +49,12 @@ impl<'a> WorkerScratch<'a> {
     }
 }
 
-#[inline]
-fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
-    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-}
-
 /// Normalizes a configured root path into `(emit_prefix, should_emit_root_dir)` matching `fzf`:
 /// - `"."`, `"./"`, `"./."`, `""` -> `(b"", false)` (opens `"."`)
 /// - `"/"`, `"///"` -> `(b"/", true)` (opens `"/"`)
 /// - `"./sub"`, `"sub"`, `"sub/"` -> `(b"sub/", true)` (opens `"sub"`)
 /// - `"/abs/path/"` -> `(b"/abs/path/", true)` (opens `"/abs/path"`)
-fn normalize_root(raw: &str) -> (Vec<u8>, bool) {
+pub(super) fn normalize_root(raw: &str) -> (Vec<u8>, bool) {
     let bytes = raw.as_bytes();
     if bytes.is_empty() {
         return (Vec::new(), false);
@@ -396,7 +86,7 @@ fn normalize_root(raw: &str) -> (Vec<u8>, bool) {
 }
 
 #[inline]
-fn prefix_to_open_path(prefix: &[u8]) -> &[u8] {
+pub(super) fn prefix_to_open_path(prefix: &[u8]) -> &[u8] {
     if prefix.is_empty() {
         b"."
     } else if prefix == b"/" {
@@ -407,8 +97,8 @@ fn prefix_to_open_path(prefix: &[u8]) -> &[u8] {
 }
 
 /// Lazily resolves `(dev, ino)` for all intermediate ancestor directories in `prefix`
-/// that have not yet been statted. Invoked ONLY when a symlink-to-directory is encountered,
-/// keeping normal directory traversal completely free of per-directory `fstat` syscalls.
+/// that have not yet been statted. Invoked only when a symlink-to-directory is encountered,
+/// keeping normal directory traversal free of per-directory `fstat` syscalls.
 fn ensure_ancestors_statted(
     reader: &dyn OsDirReader,
     prefix: &[u8],
@@ -434,6 +124,44 @@ fn ensure_ancestors_statted(
         }
     }
     *statted_prefix_len = prefix.len();
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn try_enqueue_dir_child(
+    prefix: &mut Vec<u8>,
+    name: &[u8],
+    dir_state: &PrefixState,
+    pruner: &dyn PrefixPruner,
+    pruner_active: bool,
+    symlink_id: Option<(u64, u64)>,
+    child_names: &mut Vec<u8>,
+    children: &mut Vec<ChildEntry>,
+) {
+    let child_state = if pruner_active {
+        let saved_len = prefix.len();
+        prefix.extend_from_slice(name);
+        prefix.push(b'/');
+        let decision = pruner.advance_dir(dir_state, name, prefix);
+        prefix.truncate(saved_len);
+        match decision {
+            PrefixDecision::PruneSubtree => return,
+            PrefixDecision::Continue(st) => st,
+        }
+    } else {
+        PrefixState::empty()
+    };
+
+    if child_names.len().saturating_add(name.len()) <= u32::MAX as usize {
+        let name_start = child_names.len() as u32;
+        child_names.extend_from_slice(name);
+        children.push(ChildEntry {
+            name_start,
+            name_len: name.len() as u32,
+            state: child_state,
+            symlink_id,
+        });
+    }
 }
 
 fn process_work_item(env: &WalkEnv<'_>, ws: &mut WorkerScratch<'_>, item: WorkItem) {
@@ -462,10 +190,11 @@ fn process_work_item(env: &WalkEnv<'_>, ws: &mut WorkerScratch<'_>, item: WorkIt
             }
             ws.statted_prefix_len = ws.prefix.len();
         }
-        if env.config.include_dirs && item.emit_root_dir {
-            if !env.pruner_active || env.pruner.may_match_file(&item.state, b"") {
-                ws.emitter.push_one(&ws.prefix);
-            }
+        if env.config.include_dirs
+            && item.emit_root_dir
+            && (!env.pruner_active || env.pruner.may_match_file(&item.state, b""))
+        {
+            ws.emitter.push_one(&ws.prefix);
         }
     }
 
@@ -473,7 +202,7 @@ fn process_work_item(env: &WalkEnv<'_>, ws: &mut WorkerScratch<'_>, item: WorkIt
 }
 
 /// FD-budgeted, tail-call-closing DFS over an already-open directory `fd`.
-/// Takes ownership of `fd` and guarantees closing it on every return path.
+/// Takes ownership of `fd` and closes it on every return path.
 fn dfs_dir(
     env: &WalkEnv<'_>,
     ws: &mut WorkerScratch<'_>,
@@ -548,31 +277,16 @@ fn dfs_dir(
                         {
                             emitter.push_dir(prefix, name);
                         }
-
-                        let child_state = if pruner_active {
-                            let saved_len = prefix.len();
-                            prefix.extend_from_slice(name);
-                            prefix.push(b'/');
-                            let decision = pruner.advance_dir(dir_state, name, prefix);
-                            prefix.truncate(saved_len);
-                            match decision {
-                                PrefixDecision::PruneSubtree => return,
-                                PrefixDecision::Continue(st) => st,
-                            }
-                        } else {
-                            PrefixState::empty()
-                        };
-
-                        if child_names.len().saturating_add(name.len()) <= u32::MAX as usize {
-                            let name_start = child_names.len() as u32;
-                            child_names.extend_from_slice(name);
-                            children.push(ChildEntry {
-                                name_start,
-                                name_len: name.len() as u32,
-                                state: child_state,
-                                symlink_id: None,
-                            });
-                        }
+                        try_enqueue_dir_child(
+                            prefix,
+                            name,
+                            dir_state,
+                            pruner,
+                            pruner_active,
+                            None,
+                            &mut child_names,
+                            &mut children,
+                        );
                     }
                     DirEntryKind::Symlink => {
                         if config.should_skip_hidden(name) {
@@ -615,31 +329,16 @@ fn dfs_dir(
                                     }
                                 }
 
-                                let child_state = if pruner_active {
-                                    let saved_len = prefix.len();
-                                    prefix.extend_from_slice(name);
-                                    prefix.push(b'/');
-                                    let decision = pruner.advance_dir(dir_state, name, prefix);
-                                    prefix.truncate(saved_len);
-                                    match decision {
-                                        PrefixDecision::PruneSubtree => return,
-                                        PrefixDecision::Continue(st) => st,
-                                    }
-                                } else {
-                                    PrefixState::empty()
-                                };
-
-                                if child_names.len().saturating_add(name.len()) <= u32::MAX as usize
-                                {
-                                    let name_start = child_names.len() as u32;
-                                    child_names.extend_from_slice(name);
-                                    children.push(ChildEntry {
-                                        name_start,
-                                        name_len: name.len() as u32,
-                                        state: child_state,
-                                        symlink_id: Some(target_id),
-                                    });
-                                }
+                                try_enqueue_dir_child(
+                                    prefix,
+                                    name,
+                                    dir_state,
+                                    pruner,
+                                    pruner_active,
+                                    Some(target_id),
+                                    &mut child_names,
+                                    &mut children,
+                                );
                             }
                             Some(info) if info.kind == DirEntryKind::Other => {}
                             // Regular file target or broken symlink (`None`): emit as file
@@ -671,7 +370,7 @@ fn dfs_dir(
         return;
     }
 
-    // Work-stealing donation: keep the last child for hot local tail-call `openat`
+    // Work-stealing donation: keep the last child for local tail-call `openat`
     // recursion and donate siblings when other workers are idle or at depth 0.
     let mut local_start = 0usize;
     if let Some(coord) = env.coord {
@@ -719,13 +418,12 @@ fn dfs_dir(
     let saved_ancestors_len = ws.ancestors.len();
     let saved_statted_len = ws.statted_prefix_len;
 
-    for i in local_start..total_children {
+    for (i, child) in children.iter().enumerate().skip(local_start) {
         if is_cancelled(env.cancel) {
             break;
         }
 
         let is_last = i + 1 == total_children;
-        let child = &children[i];
         let start = child.name_start as usize;
         let child_name = &child_names[start..start + child.name_len as usize];
 
@@ -835,14 +533,13 @@ impl ParallelWalker {
         items
     }
 
-    /// Walks all configured roots in parallel and collects surviving paths into
-    /// contiguous `WalkedBatch` slabs.
-    pub fn walk_collect(
+    fn run_workers<R: Send>(
         &self,
         config: &WalkerConfig,
         pruner: &dyn PrefixPruner,
         cancel: Option<&AtomicBool>,
-    ) -> Vec<WalkedBatch> {
+        worker_fn: impl Fn(&WalkEnv<'_>, usize, Vec<WorkItem>) -> R + Sync,
+    ) -> Vec<R> {
         if is_cancelled(cancel) || (!config.include_files && !config.include_dirs) {
             return Vec::new();
         }
@@ -862,7 +559,6 @@ impl ParallelWalker {
         let read_buf_size = self.reader.read_buffer_size();
 
         if num_workers == 1 {
-            let mut completed = Vec::new();
             let env = WalkEnv {
                 reader: self.reader.as_ref(),
                 config,
@@ -873,26 +569,18 @@ impl ParallelWalker {
                 num_workers: 1,
                 coord: None,
             };
-            let mut ws = WorkerScratch::new(read_buf_size, BatchEmitter::for_collect(&mut completed));
-            for item in initial {
-                if is_cancelled(cancel) {
-                    break;
-                }
-                process_work_item(&env, &mut ws, item);
-            }
-            ws.emitter.flush();
-            return completed;
+            return vec![worker_fn(&env, read_buf_size, initial)];
         }
 
         let coord = WorkStealCoord::new(initial);
-        let per_worker_results: Vec<Vec<WalkedBatch>> = std::thread::scope(|scope| {
+        let worker_ref = &worker_fn;
+        std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(num_workers);
             for _ in 0..num_workers {
                 let coord_ref = &coord;
                 let reader_ref = self.reader.as_ref();
                 handles.push(scope.spawn(move || {
                     reader_ref.configure_worker_thread();
-                    let mut completed = Vec::new();
                     let env = WalkEnv {
                         reader: reader_ref,
                         config,
@@ -903,28 +591,36 @@ impl ParallelWalker {
                         num_workers,
                         coord: Some(coord_ref),
                     };
-                    let mut ws =
-                        WorkerScratch::new(read_buf_size, BatchEmitter::for_collect(&mut completed));
-                    while let Some(item) = coord_ref.pop_or_wait(cancel) {
-                        process_work_item(&env, &mut ws, item);
-                        coord_ref.finish_one();
-                    }
-                    ws.emitter.flush();
-                    completed
+                    worker_ref(&env, read_buf_size, Vec::new())
                 }));
             }
-            let mut all = Vec::with_capacity(num_workers);
-            for h in handles {
-                if let Ok(batches) = h.join() {
-                    all.push(batches);
-                }
-            }
-            all
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                .collect()
+        })
+    }
+
+    /// Walks all configured roots in parallel and collects surviving paths into
+    /// contiguous `WalkedBatch` slabs.
+    pub fn walk_collect(
+        &self,
+        config: &WalkerConfig,
+        pruner: &dyn PrefixPruner,
+        cancel: Option<&AtomicBool>,
+    ) -> Vec<WalkedBatch> {
+        let per_worker = self.run_workers(config, pruner, cancel, |env, read_buf_size, direct| {
+            let mut completed = Vec::new();
+            let mut ws =
+                WorkerScratch::new(read_buf_size, BatchEmitter::for_collect(&mut completed));
+            run_worker_loop(env, &mut ws, direct);
+            ws.emitter.flush();
+            completed
         });
 
-        let total_batches: usize = per_worker_results.iter().map(|v| v.len()).sum();
+        let total_batches: usize = per_worker.iter().map(|v| v.len()).sum();
         let mut out = Vec::with_capacity(total_batches);
-        for mut batches in per_worker_results {
+        for mut batches in per_worker {
             out.append(&mut batches);
         }
         out
@@ -942,108 +638,31 @@ impl ParallelWalker {
     ) where
         F: Fn(WalkedBatch) + Send + Sync,
     {
-        if cancel.load(Ordering::Relaxed) || (!config.include_files && !config.include_dirs) {
-            return;
-        }
-
-        let pruner_active = pruner.is_active();
-        let initial = self.build_initial_work(config, pruner, pruner_active);
-        if initial.is_empty() {
-            return;
-        }
-
-        let num_workers = config
-            .walker_threads
-            .unwrap_or_else(|| self.reader.recommended_walker_threads())
-            .max(1);
-        // Per-worker open-FD depth budget: floor((RLIMIT_NOFILE - reserved) / num_workers).
-        let fd_budget = self.reader.fd_depth_budget(num_workers).max(1);
-        let read_buf_size = self.reader.read_buffer_size();
         let batch_size = batch_size.max(1);
-
-        if num_workers == 1 {
-            let env = WalkEnv {
-                reader: self.reader.as_ref(),
-                config,
-                pruner,
-                pruner_active,
-                cancel: Some(cancel),
-                fd_budget,
-                num_workers: 1,
-                coord: None,
-            };
-            let mut ws =
-                WorkerScratch::new(read_buf_size, BatchEmitter::for_stream(batch_size, &on_batch));
-            for item in initial {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                process_work_item(&env, &mut ws, item);
-            }
-            ws.emitter.flush();
-            return;
-        }
-
-        let coord = WorkStealCoord::new(initial);
         let on_batch_ref: &(dyn Fn(WalkedBatch) + Send + Sync) = &on_batch;
-
-        std::thread::scope(|scope| {
-            for _ in 0..num_workers {
-                let coord_ref = &coord;
-                let reader_ref = self.reader.as_ref();
-                scope.spawn(move || {
-                    reader_ref.configure_worker_thread();
-                    let env = WalkEnv {
-                        reader: reader_ref,
-                        config,
-                        pruner,
-                        pruner_active,
-                        cancel: Some(cancel),
-                        fd_budget,
-                        num_workers,
-                        coord: Some(coord_ref),
-                    };
-                    let mut ws = WorkerScratch::new(
-                        read_buf_size,
-                        BatchEmitter::for_stream(batch_size, on_batch_ref),
-                    );
-                    while let Some(item) = coord_ref.pop_or_wait(Some(cancel)) {
-                        process_work_item(&env, &mut ws, item);
-                        coord_ref.finish_one();
-                    }
-                    ws.emitter.flush();
-                });
-            }
+        self.run_workers(config, pruner, Some(cancel), |env, read_buf_size, direct| {
+            let mut ws = WorkerScratch::new(
+                read_buf_size,
+                BatchEmitter::for_stream(batch_size, on_batch_ref),
+            );
+            run_worker_loop(env, &mut ws, direct);
+            ws.emitter.flush();
         });
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{normalize_root, prefix_to_open_path};
-
-    #[test]
-    fn root_normalization_and_open_path_cases() {
-        assert_eq!(normalize_root(""), (b"".to_vec(), false));
-        assert_eq!(normalize_root("."), (b"".to_vec(), false));
-        assert_eq!(normalize_root("./"), (b"".to_vec(), false));
-        assert_eq!(normalize_root("./."), (b"".to_vec(), false));
-        assert_eq!(normalize_root("././"), (b"".to_vec(), false));
-        assert_eq!(normalize_root("/"), (b"/".to_vec(), true));
-        assert_eq!(normalize_root("///"), (b"/".to_vec(), true));
-        assert_eq!(normalize_root("./sub"), (b"sub/".to_vec(), true));
-        assert_eq!(normalize_root("./sub/"), (b"sub/".to_vec(), true));
-        assert_eq!(normalize_root(".//sub///"), (b"sub/".to_vec(), true));
-        assert_eq!(normalize_root("sub"), (b"sub/".to_vec(), true));
-        assert_eq!(normalize_root("sub/"), (b"sub/".to_vec(), true));
-        assert_eq!(normalize_root("/abs/path/"), (b"/abs/path/".to_vec(), true));
-        assert_eq!(normalize_root(".."), (b"../".to_vec(), true));
-        assert_eq!(normalize_root(".hidden"), (b".hidden/".to_vec(), true));
-
-        assert_eq!(prefix_to_open_path(b""), b".");
-        assert_eq!(prefix_to_open_path(b"/"), b"/");
-        assert_eq!(prefix_to_open_path(b"sub/"), b"sub");
-        assert_eq!(prefix_to_open_path(b"/abs/path/"), b"/abs/path");
-        assert_eq!(prefix_to_open_path(b"../"), b"..");
+fn run_worker_loop(env: &WalkEnv<'_>, ws: &mut WorkerScratch<'_>, direct: Vec<WorkItem>) {
+    if let Some(coord) = env.coord {
+        while let Some(item) = coord.pop_or_wait(env.cancel) {
+            process_work_item(env, ws, item);
+            coord.finish_one();
+        }
+    } else {
+        for item in direct {
+            if is_cancelled(env.cancel) {
+                break;
+            }
+            process_work_item(env, ws, item);
+        }
     }
 }

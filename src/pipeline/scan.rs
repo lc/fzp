@@ -1,17 +1,22 @@
+//! Parallel slab and span scanning helpers for both the identity fast path
+//! and `--ansi` / `--nth` / `--with-nth` transformed evaluation.
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use crate::domain::{ItemSpan, QueryPlan, ScoreScheme, ScoredItem, TermMatch};
+use crate::domain::{
+    ItemSpan, QueryPlan, ScoreScheme, ScoredItem, SearchConfig, TermMatch, TiebreakCriterion,
+};
 use crate::ingest::partition_delimited_ranges;
 use crate::matcher::query::{byte_rarity_weight, is_ultra_rare_byte};
 use crate::matcher::simd::{
     find_byte, find_byte_or_non_ascii, find_delim_and_ascii_16, is_all_ascii, rfind_byte,
-    trimmed_char_len_ascii_hint,
+    trimmed_char_len, trimmed_char_len_ascii_hint,
 };
 use crate::matcher::smith_waterman::compute_pathname_len;
-use crate::ports::{CorpusStore, MatcherScratch, PlanEvaluator};
-
-use super::filter::adjust_span_for_tiebreak;
+use crate::ports::{CorpusStore, LineBatch, MatcherScratch, PlanEvaluator};
+use crate::text::ansi::strip_ansi_into;
+use crate::text::fields::{apply_with_nth_into, eval_plan_on_nth, TokenSpan};
 
 /// Dynamic work-stealing chunk size; keeps scheduling fine enough to avoid
 /// tail stragglers on heterogeneous P/E cores.
@@ -59,7 +64,7 @@ impl<T> SegmentedCollector<T> {
         if self.blocks.is_empty() {
             return self.cur;
         }
-        let total: usize = self.blocks.iter().map(|b| b.len()).sum::<usize>() + self.cur.len();
+        let total: usize = self.blocks.iter().map(Vec::len).sum::<usize>() + self.cur.len();
         let mut out = Vec::with_capacity(total);
         for b in self.blocks {
             out.extend(b);
@@ -74,6 +79,69 @@ pub(super) struct RareJumpAnchor {
     needle: u8,
     case_sensitive: bool,
     check_non_ascii: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct EvalCtx<'a> {
+    pub plan: &'a QueryPlan,
+    pub scheme: ScoreScheme,
+    pub needs_pathname: bool,
+    pub trim_begin: bool,
+    pub needs_span: bool,
+    pub evaluator: &'a dyn PlanEvaluator,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SlabScanSpec<'a> {
+    pub delim: u8,
+    pub rare_anchor: Option<RareJumpAnchor>,
+    pub plan: &'a QueryPlan,
+    pub scheme: ScoreScheme,
+    pub needs_span: bool,
+    pub evaluator: &'a dyn PlanEvaluator,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ItemLoc {
+    pub item_index: u32,
+    pub slab_id: u32,
+    pub offset: u32,
+}
+
+pub(super) struct FastScanScratch {
+    scratch: MatcherScratch,
+    lines_buf: Vec<(u32, u32, bool)>,
+    batch_out: Vec<(usize, TermMatch)>,
+}
+
+impl FastScanScratch {
+    pub(super) fn new() -> Self {
+        Self {
+            scratch: MatcherScratch::with_capacity(256),
+            lines_buf: Vec::with_capacity(LINE_MICRO_BATCH),
+            batch_out: Vec::with_capacity(LINE_MICRO_BATCH),
+        }
+    }
+}
+
+struct TransformScratch {
+    scratch: MatcherScratch,
+    ansi_scratch: Vec<u8>,
+    display_scratch: Vec<u8>,
+    tokens: Vec<TokenSpan>,
+    ranges: Vec<(usize, usize)>,
+}
+
+impl TransformScratch {
+    fn new() -> Self {
+        Self {
+            scratch: MatcherScratch::with_capacity(256),
+            ansi_scratch: Vec::with_capacity(256),
+            display_scratch: Vec::with_capacity(256),
+            tokens: Vec::with_capacity(32),
+            ranges: Vec::with_capacity(16),
+        }
+    }
 }
 
 /// Picks an ultra-rare required byte from a single-term positive ASCII clause so
@@ -119,7 +187,45 @@ pub(super) fn pick_rare_jump_anchor(plan: &QueryPlan, delim: u8) -> Option<RareJ
     best.map(|(_, a)| a)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[inline]
+fn leading_ascii_ws(line: &[u8]) -> u32 {
+    if line.is_empty() || line[0] > b' ' {
+        return 0;
+    }
+    let mut lead = 0usize;
+    while lead < line.len() && line[lead].is_ascii_whitespace() {
+        lead += 1;
+    }
+    lead as u32
+}
+
+/// Adjust match end for `begin`/`end` tiebreaks to match `fzf`, which subtracts
+/// leading ASCII whitespace up to `begin` from `match_end` while keeping raw
+/// byte offsets for `pathname`.
+#[inline]
+pub(super) fn adjust_span_for_tiebreak(
+    line: &[u8],
+    begin: u32,
+    end: u32,
+    trim_end: bool,
+) -> (u32, u32) {
+    if !trim_end || line.is_empty() || line[0] > b' ' {
+        return (begin, end);
+    }
+    let lead = leading_ascii_ws(line).min(begin);
+    (begin, end.saturating_sub(lead))
+}
+
+#[inline]
+pub(super) fn needs_match_span(tiebreaks: &[TiebreakCriterion]) -> bool {
+    tiebreaks.iter().any(|t| {
+        matches!(
+            t,
+            TiebreakCriterion::Begin | TiebreakCriterion::End | TiebreakCriterion::Pathname
+        )
+    })
+}
+
 #[inline]
 pub(super) fn make_scored_item(
     line: &[u8],
@@ -127,9 +233,7 @@ pub(super) fn make_scored_item(
     tm: TermMatch,
     needs_pathname: bool,
     trim_begin: bool,
-    item_index: u32,
-    slab_id: u32,
-    offset: u32,
+    loc: ItemLoc,
 ) -> ScoredItem {
     let pathname_len = if needs_pathname {
         compute_pathname_len(line)
@@ -144,36 +248,28 @@ pub(super) fn make_scored_item(
         item_len: line.len() as u32,
         sort_len: trimmed_char_len_ascii_hint(line, is_ascii),
         pathname_len,
-        item_index,
-        slab_id,
-        offset,
+        item_index: loc.item_index,
+        slab_id: loc.slab_id,
+        offset: loc.offset,
     }
 }
 
 /// Scans `[start..end)` of `slab`, emitting each matched line to `push_item`.
 /// Uses rare-byte jumping when a sound anchor exists, otherwise fuses delimiter
 /// and ASCII scanning with batched evaluation.
-#[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) fn scan_slab_range<T, FPush>(
     slab: &[u8],
     start: usize,
     end: usize,
-    delim: u8,
-    rare_anchor: Option<RareJumpAnchor>,
-    plan: &QueryPlan,
-    scheme: ScoreScheme,
-    needs_span: bool,
-    evaluator: &dyn PlanEvaluator,
-    scratch: &mut MatcherScratch,
-    lines_buf: &mut Vec<(u32, u32, bool)>,
-    batch_out: &mut Vec<(usize, TermMatch)>,
+    spec: &SlabScanSpec<'_>,
+    bufs: &mut FastScanScratch,
     collector: &mut SegmentedCollector<T>,
     mut push_item: FPush,
 ) where
     FPush: FnMut(u32, &[u8], bool, TermMatch, &mut SegmentedCollector<T>),
 {
-    if let Some(anchor) = rare_anchor {
+    if let Some(anchor) = spec.rare_anchor {
         let mut pos = start;
         while pos < end {
             let Some(rel) = find_byte_or_non_ascii(
@@ -185,19 +281,24 @@ pub(super) fn scan_slab_range<T, FPush>(
                 break;
             };
             let hit = pos + rel;
-            let line_start = match rfind_byte(&slab[pos..hit], delim) {
+            let line_start = match rfind_byte(&slab[pos..hit], spec.delim) {
                 Some(r) => pos + r + 1,
                 None => pos,
             };
-            let line_end = match find_byte(&slab[hit..end], delim) {
+            let line_end = match find_byte(&slab[hit..end], spec.delim) {
                 Some(r) => hit + r,
                 None => end,
             };
             let line = &slab[line_start..line_end];
             let line_ascii = is_all_ascii(line);
-            if let Some(tm) =
-                evaluator.eval_plan_hint(plan, line, scheme, line_ascii, needs_span, scratch)
-            {
+            if let Some(tm) = spec.evaluator.eval_plan_hint(
+                spec.plan,
+                line,
+                spec.scheme,
+                line_ascii,
+                spec.needs_span,
+                &mut bufs.scratch,
+            ) {
                 push_item(line_start as u32, line, line_ascii, tm, collector);
             }
             pos = if line_end < end { line_end + 1 } else { end };
@@ -207,20 +308,31 @@ pub(super) fn scan_slab_range<T, FPush>(
 
     let mut pos = start;
     while pos < end {
-        lines_buf.clear();
-        while pos < end && lines_buf.len() < LINE_MICRO_BATCH {
-            let (rel_opt, is_ascii) = find_delim_and_ascii_16(&slab[pos..end], delim);
+        bufs.lines_buf.clear();
+        while pos < end && bufs.lines_buf.len() < LINE_MICRO_BATCH {
+            let (rel_opt, is_ascii) = find_delim_and_ascii_16(&slab[pos..end], spec.delim);
             let line_end = match rel_opt {
                 Some(rel) => pos + rel,
                 None => end,
             };
-            lines_buf.push((pos as u32, (line_end - pos) as u32, is_ascii));
+            bufs.lines_buf
+                .push((pos as u32, (line_end - pos) as u32, is_ascii));
             pos = if line_end < end { line_end + 1 } else { end };
         }
-        batch_out.clear();
-        evaluator.eval_lines_batch(plan, slab, lines_buf, scheme, needs_span, scratch, batch_out);
-        for &(lidx, tm) in batch_out.iter() {
-            let (off, len, is_ascii) = lines_buf[lidx];
+        bufs.batch_out.clear();
+        spec.evaluator.eval_lines_batch(
+            spec.plan,
+            LineBatch {
+                slab,
+                lines: &bufs.lines_buf,
+            },
+            spec.scheme,
+            spec.needs_span,
+            &mut bufs.scratch,
+            &mut bufs.batch_out,
+        );
+        for &(lidx, tm) in &bufs.batch_out {
+            let (off, len, is_ascii) = bufs.lines_buf[lidx];
             let st = off as usize;
             let line = &slab[st..st + len as usize];
             push_item(off, line, is_ascii, tm, collector);
@@ -228,25 +340,19 @@ pub(super) fn scan_slab_range<T, FPush>(
     }
 }
 
-/// Dispatches `scan_range` either inline (small slabs or single-threaded) or via
-/// dynamic work-stealing across ~1 MiB delimiter-aligned ranges, returning
-/// non-empty chunk block lists in strict input chunk order.
-pub(super) fn scan_slab_parallel<T, FScan>(
+/// Runs `scan_chunk` inline on small slabs or via work-stealing across ~1 MiB
+/// delimiter-aligned ranges, preserving input chunk order in the output.
+fn run_work_stealing_ranges<T, S, FWorker, FChunk>(
     slab: &[u8],
     delim: u8,
     threads: usize,
-    scan_range: FScan,
+    init_worker: FWorker,
+    scan_chunk: FChunk,
 ) -> Vec<Vec<Vec<T>>>
 where
     T: Send,
-    FScan: Fn(
-            usize,
-            usize,
-            &mut MatcherScratch,
-            &mut Vec<(u32, u32, bool)>,
-            &mut Vec<(usize, TermMatch)>,
-            &mut SegmentedCollector<T>,
-        ) + Sync,
+    FWorker: Fn() -> S + Sync,
+    FChunk: Fn(usize, usize, &mut S) -> Vec<Vec<T>> + Sync,
 {
     let effective_threads = if slab.len() < 32 * 1024 || threads <= 1 {
         1
@@ -255,19 +361,8 @@ where
     };
 
     if effective_threads == 1 {
-        let mut scratch = MatcherScratch::with_capacity(256);
-        let mut lines_buf = Vec::with_capacity(LINE_MICRO_BATCH);
-        let mut batch_out = Vec::with_capacity(LINE_MICRO_BATCH);
-        let mut collector = SegmentedCollector::<T>::new();
-        scan_range(
-            0,
-            slab.len(),
-            &mut scratch,
-            &mut lines_buf,
-            &mut batch_out,
-            &mut collector,
-        );
-        let blocks = collector.into_blocks();
+        let mut worker = init_worker();
+        let blocks = scan_chunk(0, slab.len(), &mut worker);
         return if blocks.is_empty() {
             Vec::new()
         } else {
@@ -284,30 +379,20 @@ where
 
     std::thread::scope(|s| {
         for _ in 0..workers {
-            let scan_ref = &scan_range;
+            let init_ref = &init_worker;
+            let scan_ref = &scan_chunk;
             let ranges_ref = &ranges;
             let next_ref = &next_chunk;
             let slots_ref = &slots;
             s.spawn(move || {
-                let mut scratch = MatcherScratch::with_capacity(256);
-                let mut lines_buf = Vec::with_capacity(LINE_MICRO_BATCH);
-                let mut batch_out = Vec::with_capacity(LINE_MICRO_BATCH);
+                let mut worker = init_ref();
                 loop {
                     let cid = next_ref.fetch_add(1, Ordering::Relaxed);
                     if cid >= num_ranges {
                         break;
                     }
                     let (start, end) = ranges_ref[cid];
-                    let mut collector = SegmentedCollector::<T>::new();
-                    scan_ref(
-                        start,
-                        end,
-                        &mut scratch,
-                        &mut lines_buf,
-                        &mut batch_out,
-                        &mut collector,
-                    );
-                    let blocks = collector.into_blocks();
+                    let blocks = scan_ref(start, end, &mut worker);
                     if !blocks.is_empty() {
                         *slots_ref[cid].lock().unwrap() = blocks;
                     }
@@ -323,52 +408,74 @@ where
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Dispatches `scan_range` across `slab` using dynamic work-stealing, returning
+/// non-empty chunk block lists in input chunk order.
+pub(super) fn scan_slab_parallel<T, FScan>(
+    slab: &[u8],
+    delim: u8,
+    threads: usize,
+    scan_range: FScan,
+) -> Vec<Vec<Vec<T>>>
+where
+    T: Send,
+    FScan: Fn(usize, usize, &mut FastScanScratch, &mut SegmentedCollector<T>) + Sync,
+{
+    run_work_stealing_ranges(
+        slab,
+        delim,
+        threads,
+        FastScanScratch::new,
+        |start, end, state| {
+            let mut collector = SegmentedCollector::<T>::new();
+            scan_range(start, end, state, &mut collector);
+            collector.into_blocks()
+        },
+    )
+}
+
 #[inline]
 fn score_span_slice(
     corpus: &dyn CorpusStore,
     spans: &[ItemSpan],
-    plan: &QueryPlan,
-    scheme: ScoreScheme,
-    needs_pathname: bool,
-    trim_begin: bool,
-    needs_span: bool,
-    evaluator: &dyn PlanEvaluator,
+    ctx: &EvalCtx<'_>,
     out: &mut Vec<ScoredItem>,
 ) {
     let mut scratch = MatcherScratch::with_capacity(256);
     for &span in spans {
         let bytes = corpus.get_bytes(span);
         let line_ascii = is_all_ascii(bytes);
-        if let Some(tm) =
-            evaluator.eval_plan_hint(plan, bytes, scheme, line_ascii, needs_span, &mut scratch)
-        {
+        if let Some(tm) = ctx.evaluator.eval_plan_hint(
+            ctx.plan,
+            bytes,
+            ctx.scheme,
+            line_ascii,
+            ctx.needs_span,
+            &mut scratch,
+        ) {
             out.push(make_scored_item(
                 bytes,
                 line_ascii,
                 tm,
-                needs_pathname,
-                trim_begin,
-                span.index,
-                span.slab_id,
-                span.offset,
+                ctx.needs_pathname,
+                ctx.trim_begin,
+                ItemLoc {
+                    item_index: span.index,
+                    slab_id: span.slab_id,
+                    offset: span.offset,
+                },
             ));
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn score_spans_parallel_chunks(
-    corpus: &dyn CorpusStore,
+fn score_spans_parallel_with<FSlice>(
     spans: &[ItemSpan],
-    plan: &QueryPlan,
-    scheme: ScoreScheme,
-    needs_pathname: bool,
-    trim_begin: bool,
-    needs_span: bool,
-    evaluator: &dyn PlanEvaluator,
     max_threads: usize,
-) -> Vec<Vec<ScoredItem>> {
+    score_slice: FSlice,
+) -> Vec<Vec<ScoredItem>>
+where
+    FSlice: Fn(&[ItemSpan], &mut Vec<ScoredItem>) + Sync,
+{
     if spans.is_empty() {
         return Vec::new();
     }
@@ -381,37 +488,18 @@ pub(super) fn score_spans_parallel_chunks(
 
     if threads == 1 {
         let mut out = Vec::with_capacity(spans.len().min(4096));
-        score_span_slice(
-            corpus,
-            spans,
-            plan,
-            scheme,
-            needs_pathname,
-            trim_begin,
-            needs_span,
-            evaluator,
-            &mut out,
-        );
+        score_slice(spans, &mut out);
         return if out.is_empty() { Vec::new() } else { vec![out] };
     }
 
     let chunk_size = spans.len().div_ceil(threads);
     let parts: Vec<Vec<ScoredItem>> = std::thread::scope(|s| {
+        let score_ref = &score_slice;
         let mut handles = Vec::with_capacity(threads);
         for chunk in spans.chunks(chunk_size) {
             handles.push(s.spawn(move || {
                 let mut local = Vec::new();
-                score_span_slice(
-                    corpus,
-                    chunk,
-                    plan,
-                    scheme,
-                    needs_pathname,
-                    trim_begin,
-                    needs_span,
-                    evaluator,
-                    &mut local,
-                );
+                score_ref(chunk, &mut local);
                 local
             }));
         }
@@ -424,30 +512,182 @@ pub(super) fn score_spans_parallel_chunks(
     parts.into_iter().filter(|v| !v.is_empty()).collect()
 }
 
+fn flatten_chunks(chunks: Vec<Vec<ScoredItem>>) -> Vec<ScoredItem> {
+    let total: usize = chunks.iter().map(Vec::len).sum();
+    let mut merged = Vec::with_capacity(total);
+    for chunk in chunks {
+        merged.extend(chunk);
+    }
+    merged
+}
+
+pub(super) fn score_spans_parallel_chunks(
+    corpus: &dyn CorpusStore,
+    spans: &[ItemSpan],
+    ctx: &EvalCtx<'_>,
+    max_threads: usize,
+) -> Vec<Vec<ScoredItem>> {
+    score_spans_parallel_with(spans, max_threads, |slice, out| {
+        score_span_slice(corpus, slice, ctx, out);
+    })
+}
+
 pub(super) fn score_spans_parallel(
     corpus: &dyn CorpusStore,
     spans: &[ItemSpan],
-    plan: &QueryPlan,
-    scheme: ScoreScheme,
-    needs_pathname: bool,
-    evaluator: &dyn PlanEvaluator,
+    ctx: &EvalCtx<'_>,
     max_threads: usize,
 ) -> Vec<ScoredItem> {
-    let chunks = score_spans_parallel_chunks(
+    flatten_chunks(score_spans_parallel_chunks(corpus, spans, ctx, max_threads))
+}
+
+/// Evaluates a raw line under `--ansi`, `--nth`, or `--with-nth` transforms,
+/// reusing caller-owned scratch buffers.
+#[inline]
+fn eval_line_transformed(
+    raw: &[u8],
+    ctx: &EvalCtx<'_>,
+    config: &SearchConfig,
+    scratch: &mut TransformScratch,
+    loc: ItemLoc,
+) -> Option<ScoredItem> {
+    let clean = if config.ansi {
+        strip_ansi_into(raw, &mut scratch.ansi_scratch)
+    } else {
+        raw
+    };
+    let view = if !config.field_transform.with_nth.is_empty() {
+        apply_with_nth_into(
+            clean,
+            &config.field_transform,
+            &mut scratch.tokens,
+            &mut scratch.display_scratch,
+        )
+    } else {
+        clean
+    };
+    let tm = eval_plan_on_nth(
+        ctx.plan,
+        view,
+        &config.field_transform,
+        ctx.scheme,
+        ctx.evaluator,
+        &mut scratch.scratch,
+        &mut scratch.tokens,
+        &mut scratch.ranges,
+    )?;
+
+    // `--tiebreak=length` uses the displayed (`--with-nth`, ANSI-stripped) text length,
+    // which equals the full ANSI-cleaned line when `--with-nth` is unset (matching `fzf`).
+    let sort_len = trimmed_char_len(view);
+    let raw_len = raw.len() as u32;
+    let pathname_len = if ctx.needs_pathname {
+        let view_base_start = (view.len() as u32).saturating_sub(compute_pathname_len(view));
+        raw_len.saturating_sub(view_base_start)
+    } else {
+        0
+    };
+    let (adj_begin, adj_end) = adjust_span_for_tiebreak(view, tm.begin, tm.end, ctx.trim_begin);
+    Some(ScoredItem {
+        score: tm.score,
+        match_begin: adj_begin,
+        match_end: adj_end,
+        item_len: raw_len,
+        sort_len,
+        pathname_len,
+        item_index: loc.item_index,
+        slab_id: loc.slab_id,
+        offset: loc.offset,
+    })
+}
+
+/// Work-stealing parallel scan for slabs when `--ansi`, `--nth`, or `--with-nth`
+/// transforms are enabled.
+pub(super) fn scan_slab_parallel_transformed(
+    slab: &[u8],
+    base_offset: u32,
+    slab_id: u32,
+    ctx: &EvalCtx<'_>,
+    config: &SearchConfig,
+    threads: usize,
+) -> Vec<Vec<Vec<ScoredItem>>> {
+    let delim = config.delimiter;
+    run_work_stealing_ranges(
+        slab,
+        delim,
+        threads,
+        TransformScratch::new,
+        |start, end, scratch| {
+            let mut collector = SegmentedCollector::<ScoredItem>::new();
+            let mut local_rank: u32 = 0;
+            let mut pos = start;
+            while pos < end {
+                let line_end = match find_byte(&slab[pos..end], delim) {
+                    Some(rel) => pos + rel,
+                    None => end,
+                };
+                let raw = &slab[pos..line_end];
+                let loc = ItemLoc {
+                    item_index: local_rank,
+                    slab_id,
+                    offset: base_offset.saturating_add(pos as u32),
+                };
+                if let Some(item) = eval_line_transformed(raw, ctx, config, scratch, loc) {
+                    collector.push(item);
+                    local_rank = local_rank.saturating_add(1);
+                }
+                pos = if line_end < end { line_end + 1 } else { end };
+            }
+            collector.into_blocks()
+        },
+    )
+}
+
+fn score_span_slice_transformed(
+    corpus: &dyn CorpusStore,
+    spans: &[ItemSpan],
+    ctx: &EvalCtx<'_>,
+    config: &SearchConfig,
+    out: &mut Vec<ScoredItem>,
+) {
+    let mut scratch = TransformScratch::new();
+    for &span in spans {
+        let raw = corpus.get_bytes(span);
+        let loc = ItemLoc {
+            item_index: span.index,
+            slab_id: span.slab_id,
+            offset: span.offset,
+        };
+        if let Some(item) = eval_line_transformed(raw, ctx, config, &mut scratch, loc) {
+            out.push(item);
+        }
+    }
+}
+
+pub(super) fn score_spans_parallel_chunks_transformed(
+    corpus: &dyn CorpusStore,
+    spans: &[ItemSpan],
+    ctx: &EvalCtx<'_>,
+    config: &SearchConfig,
+    max_threads: usize,
+) -> Vec<Vec<ScoredItem>> {
+    score_spans_parallel_with(spans, max_threads, |slice, out| {
+        score_span_slice_transformed(corpus, slice, ctx, config, out);
+    })
+}
+
+pub(super) fn score_spans_parallel_transformed(
+    corpus: &dyn CorpusStore,
+    spans: &[ItemSpan],
+    ctx: &EvalCtx<'_>,
+    config: &SearchConfig,
+    max_threads: usize,
+) -> Vec<ScoredItem> {
+    flatten_chunks(score_spans_parallel_chunks_transformed(
         corpus,
         spans,
-        plan,
-        scheme,
-        needs_pathname,
-        false,
-        true,
-        evaluator,
+        ctx,
+        config,
         max_threads,
-    );
-    let total: usize = chunks.iter().map(|v| v.len()).sum();
-    let mut merged = Vec::with_capacity(total);
-    for c in chunks {
-        merged.extend(c);
-    }
-    merged
+    ))
 }

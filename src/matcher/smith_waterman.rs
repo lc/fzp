@@ -159,21 +159,6 @@ fn eval_plan_single_phase(
 pub struct FzfV2Evaluator;
 
 impl FzfV2Evaluator {
-    /// Unified term matcher supporting fast scoring (`out_positions = None`)
-    /// and exact position traceback (`out_positions = Some(...)`).
-    #[inline]
-    pub fn match_term_inner(
-        &self,
-        term: &Term,
-        text: &[u8],
-        scheme: ScoreScheme,
-        literal: bool,
-        scratch: &mut MatcherScratch,
-        out_positions: Option<&mut Vec<usize>>,
-    ) -> Option<TermMatch> {
-        self.match_term_dir(term, text, scheme, literal, true, scratch, out_positions)
-    }
-
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub fn match_term_dir(
@@ -199,18 +184,6 @@ impl FzfV2Evaluator {
             out_positions,
         )
     }
-
-    /// Evaluates a full `QueryPlan` against `text`, returning combined `(score, begin, end)`.
-    #[inline]
-    pub fn eval_plan_with_begin_end(
-        &self,
-        plan: &QueryPlan,
-        text: &[u8],
-        scheme: ScoreScheme,
-        scratch: &mut MatcherScratch,
-    ) -> Option<TermMatch> {
-        self.eval_plan(plan, text, scheme, scratch)
-    }
 }
 
 impl PlanEvaluator for FzfV2Evaluator {
@@ -223,7 +196,7 @@ impl PlanEvaluator for FzfV2Evaluator {
         literal: bool,
         scratch: &mut MatcherScratch,
     ) -> Option<TermMatch> {
-        self.match_term_inner(term, text, scheme, literal, scratch, None)
+        self.match_term_dir(term, text, scheme, literal, true, scratch, None)
     }
 
     #[inline]
@@ -368,16 +341,16 @@ impl PlanEvaluator for FzfV2Evaluator {
             );
         }
 
-        // Phase 1: O(n) existence prefilter in Smith's Rule order so rejected lines run zero DP.
-        // Fuse the last single-positive clause into Phase 2 so it verifies and scores in one pass.
+        // Prefilter pass: O(n) existence check in Smith's Rule order so rejected lines run zero DP.
+        // Fuse the last single-positive clause into the scoring pass so it verifies and scores once.
         let mut winners = [0usize; 16];
         let last_pos = nc - 1;
         let last_ci = order[last_pos];
         let last_is_single_pos = plan.clauses[last_ci].terms.len() == 1
             && !plan.clauses[last_ci].terms[0].inverse;
-        let phase1_limit = if last_is_single_pos { last_pos } else { nc };
+        let prefilter_limit = if last_is_single_pos { last_pos } else { nc };
 
-        for &ci in &order[..phase1_limit] {
+        for &ci in &order[..prefilter_limit] {
             let clause = &plan.clauses[ci];
             if clause.terms.len() == 1 {
                 let t = &clause.terms[0];
@@ -386,7 +359,7 @@ impl PlanEvaluator for FzfV2Evaluator {
                 }
                 winners[ci] = 0;
             } else {
-                // Left-to-right OR short-circuiting with `usize` index (unbounded branch count).
+                // Left-to-right OR short-circuiting.
                 let mut found_idx = usize::MAX;
                 for (ti, t) in clause.terms.iter().enumerate() {
                     if term_exists_ascii(t, text) != t.inverse {
@@ -425,7 +398,7 @@ impl PlanEvaluator for FzfV2Evaluator {
             any_positive = true;
         }
 
-        for &ci in &order[..phase1_limit] {
+        for &ci in &order[..prefilter_limit] {
             let t = &plan.clauses[ci].terms[winners[ci]];
             if t.inverse {
                 continue;
@@ -462,15 +435,21 @@ impl PlanEvaluator for FzfV2Evaluator {
     fn eval_lines_batch(
         &self,
         plan: &QueryPlan,
-        slab: &[u8],
-        lines: &[(u32, u32, bool)],
+        batch: crate::ports::LineBatch<'_>,
         scheme: ScoreScheme,
         needs_span: bool,
         scratch: &mut MatcherScratch,
         out: &mut Vec<(usize, TermMatch)>,
     ) {
         super::neon_batch::eval_lines_batch_impl(
-            self, plan, slab, lines, scheme, needs_span, scratch, out,
+            self,
+            plan,
+            batch.slab,
+            batch.lines,
+            scheme,
+            needs_span,
+            scratch,
+            out,
         );
     }
 

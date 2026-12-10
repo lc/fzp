@@ -26,7 +26,7 @@ pub enum CharClass {
 #[inline]
 pub fn normalize_rune(c: char) -> char {
     let cp = c as u32;
-    if cp < 0x00C0 || cp > 0x017F {
+    if !(0x00C0..=0x017F).contains(&cp) {
         return c;
     }
     match cp {

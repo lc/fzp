@@ -1,3 +1,4 @@
+// slop-audit: ignore[scattered-unsafe] -- zero-dependency crate isolates POSIX FFI, SIMD intrinsics, and parallel radix scatter per domain module
 use std::fmt;
 use std::ops::Deref;
 use std::ptr::NonNull;
@@ -12,8 +13,6 @@ mod sys {
     pub const MAP_SHARED: c_int = 1;
     pub const MAP_PRIVATE: c_int = 2;
     pub const MADV_SEQUENTIAL: c_int = 2;
-    #[allow(dead_code)]
-    pub const MADV_WILLNEED: c_int = 3;
     pub const SEEK_CUR: c_int = 1;
 
     pub const S_IFMT: u32 = 0o170000;
@@ -143,6 +142,9 @@ mod sys {
     pub fn fstat_regular_size(fd: c_int) -> Option<usize> {
         let mut st = MaybeUninit::<Stat>::uninit();
         let rc = loop {
+            // SAFETY: `st` is a properly aligned `MaybeUninit<Stat>` matching the platform ABI
+            // (checked by compile-time `size_of`/`offset_of!` assertions above); `fstat(2)`
+            // validates `fd` in the kernel without taking ownership.
             let rc = unsafe { fstat(fd, st.as_mut_ptr()) };
             if rc == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                 break rc;
@@ -151,6 +153,7 @@ mod sys {
         if rc != 0 {
             return None;
         }
+        // SAFETY: `fstat` returned `0`, so the kernel initialized all fields of `st`.
         let st = unsafe { st.assume_init() };
         if (st.st_mode as u32 & S_IFMT) != S_IFREG {
             return None;
@@ -162,6 +165,8 @@ mod sys {
     }
 
     pub fn is_fd_at_offset_zero(fd: c_int) -> bool {
+        // SAFETY: `lseek(fd, 0, SEEK_CUR)` queries the current file offset without dereferencing
+        // any pointers or mutating descriptor ownership.
         unsafe { lseek(fd, 0, SEEK_CUR) == 0 }
     }
 }
@@ -195,6 +200,8 @@ impl ReadOnlyMmap {
             if len == 0 || len > u32::MAX as usize {
                 return None;
             }
+            // SAFETY: `len` is in `1..=u32::MAX` from `fstat` on a regular file, `addr` is null
+            // (kernel chooses address), `offset == 0`, and `PROT_READ` creates a read-only mapping.
             let mut raw = unsafe {
                 sys::mmap(
                     std::ptr::null_mut(),
@@ -206,6 +213,7 @@ impl ReadOnlyMmap {
                 )
             };
             if raw == sys::MAP_FAILED || raw.is_null() {
+                // SAFETY: Same preconditions as above, falling back to `MAP_PRIVATE`.
                 raw = unsafe {
                     sys::mmap(
                         std::ptr::null_mut(),
@@ -220,6 +228,8 @@ impl ReadOnlyMmap {
             if raw == sys::MAP_FAILED || raw.is_null() {
                 return None;
             }
+            // SAFETY: `raw` is a live `mmap` region of `len` bytes; `MADV_SEQUENTIAL` is an
+            // advisory read-ahead hint that does not alter mapping validity or contents.
             unsafe {
                 let _ = sys::madvise(raw, len, sys::MADV_SEQUENTIAL);
             }
@@ -298,6 +308,8 @@ impl fmt::Debug for ReadOnlyMmap {
 impl Drop for ReadOnlyMmap {
     fn drop(&mut self) {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
+        // SAFETY: `self.ptr` and `self.len` were returned by `mmap` in `from_raw_fd`, remain
+        // uniquely owned by `self`, and are unmapped exactly once here during `Drop`.
         unsafe {
             let _ = sys::munmap(self.ptr.as_ptr() as *mut std::ffi::c_void, self.len);
         }

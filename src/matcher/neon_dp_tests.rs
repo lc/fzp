@@ -2,7 +2,7 @@ use crate::domain::{ScoreScheme, SearchConfig};
 use crate::matcher::query::FzfQueryCompiler;
 use crate::matcher::simd;
 use crate::matcher::smith_waterman::FzfV2Evaluator;
-use crate::ports::{MatcherScratch, PlanEvaluator, QueryCompiler};
+use crate::ports::{LineBatch, MatcherScratch, PlanEvaluator, QueryCompiler};
 
 fn pack_slab(lines: &[&[u8]]) -> (Vec<u8>, Vec<(u32, u32, bool)>) {
     let mut slab = Vec::new();
@@ -37,8 +37,10 @@ fn verify_batch_parity(query: &str, lines: &[&[u8]], scheme: ScoreScheme, needs_
     let mut got = Vec::new();
     FzfV2Evaluator.eval_lines_batch(
         &plan,
-        &slab,
-        &meta,
+        LineBatch {
+            slab: &slab,
+            lines: &meta,
+        },
         scheme,
         needs_span,
         &mut sc_batch,
@@ -101,9 +103,9 @@ fn all_schemes_all_pattern_lengths_and_span_modes_parity() {
         b"/s1111111111111/isrc".to_vec(),
         b"/s11111111111111/isrc".to_vec(),
         b"/s11111111111111/isxrc".to_vec(),
-        b"/Users/cordon/Documents/dev/weather/dist/server/_next/static/isr-cache-DG5Ckc2x.js"
+        b"/srv/repo/Workspace/archive/weather/dist/server/_next/static/isr-cache-DG5Ckc2x.js"
             .to_vec(),
-        b"/Users/cordon/Documents/dev/boring/competition/raptor/ghostpdl/libpng/ci/.shellcheckrc"
+        b"/srv/repo/Workspace/archive/boring/competition/raptor/ghostpdl/libpng/ci/.shellcheckrc"
             .to_vec(),
         b"src/foo/bar/foo.rs".to_vec(),
         b"SRC/MATCHER/SMITH_WATERMAN.RS".to_vec(),

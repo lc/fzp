@@ -1,3 +1,38 @@
+/// Contiguous byte slab and `(offset, len)` span table for a batch of streamed items.
+/// Each `(offset, len)` pair in `spans` addresses `&slab[offset..offset + len]`.
+#[derive(Debug, Default)]
+pub struct WalkedBatch {
+    pub slab: Vec<u8>,
+    pub spans: Vec<(u32, u32)>,
+}
+
+impl WalkedBatch {
+    #[inline]
+    pub fn with_capacity(slab_cap: usize, span_cap: usize) -> Self {
+        Self {
+            slab: Vec::with_capacity(slab_cap),
+            spans: Vec::with_capacity(span_cap),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    #[inline]
+    pub fn get(&self, index: usize) -> &[u8] {
+        let (off, len) = self.spans[index];
+        let start = off as usize;
+        &self.slab[start..start + len as usize]
+    }
+}
+
 /// Byte span locating an item inside a `CorpusStore`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]

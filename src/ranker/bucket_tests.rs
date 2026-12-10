@@ -1,34 +1,6 @@
 use super::*;
+use crate::ranker::{chunkify_with_empties as split_into_chunks, TestRng as Rng};
 use std::cmp::Ordering;
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
-    fn range(&mut self, hi: usize) -> usize {
-        (self.next() as usize) % hi
-    }
-}
-
-fn split_into_chunks(items: &[ScoredItem], num_chunks: usize) -> Vec<Vec<ScoredItem>> {
-    if items.is_empty() {
-        return vec![Vec::new(); num_chunks];
-    }
-    let csz = items.len().div_ceil(num_chunks.max(1));
-    let mut out: Vec<Vec<ScoredItem>> = items.chunks(csz).map(|c| c.to_vec()).collect();
-    // Sprinkle empty chunks to exercise empty-chunk filtering.
-    out.insert(0, Vec::new());
-    out.push(Vec::new());
-    out
-}
 
 fn assert_matches_reference(
     items: &[ScoredItem],
@@ -507,7 +479,8 @@ fn end_tiebreak_quantized_bounds_and_monotonicity() {
         }
     }
 
-    // Full `rank_chunks` and `rank_all` with `u32::MAX` `item_len` and `match_end`.
+    // Full `rank_chunks` and `rank_all` with `u32::MAX` `item_len`, `sort_len`, and `match_end`,
+    // keeping `match_end <= sort_len` so `EndQuantized` actually executes at the `u32::MAX` boundary.
     let mut extreme_end = Vec::with_capacity(18_000);
     for i in 0..18_000u32 {
         let (me, len) = boundaries[(i as usize) % boundaries.len()];
@@ -516,7 +489,7 @@ fn end_tiebreak_quantized_bounds_and_monotonicity() {
             match_begin: 0,
             match_end: me,
             item_len: len,
-            sort_len: 10,
+            sort_len: len,
             pathname_len: 10,
             item_index: i,
             slab_id: 0,

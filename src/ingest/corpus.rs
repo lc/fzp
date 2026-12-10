@@ -12,7 +12,7 @@ const STDIN_READ_BUF_BYTES: usize = 256 * 1024;
 /// Default output buffer capacity for `BufferedStdoutSink` (512 KiB).
 pub const STDOUT_BUFFER_BYTES: usize = 512 * 1024;
 /// Maximum single direct-write chunk size for `BufferedStdoutSink::write_raw` (2 MiB).
-/// Chunking huge single slices (e.g., 121 MiB `mmap` passthrough) avoids macOS APFS
+/// Chunking huge single slices (e.g., multi-hundred-MiB `mmap` passthrough) avoids macOS APFS
 /// large-write cluster-allocation stalls while keeping syscall overhead negligible.
 pub const MAX_DIRECT_WRITE_BYTES: usize = 2 * 1024 * 1024;
 /// Stack buffer size for zero-heap-allocation piped stdin passthrough (16 KiB).
@@ -34,7 +34,6 @@ pub struct CorpusArena {
 }
 
 impl CorpusArena {
-    /// Creates an empty slab-backed arena.
     pub fn empty() -> Self {
         Self {
             backing: ArenaBacking::Slabs(Vec::new()),
@@ -42,7 +41,6 @@ impl CorpusArena {
         }
     }
 
-    /// Creates a zero-copy arena backed by a read-only `mmap`.
     pub fn from_mmap(mmap: ReadOnlyMmap) -> Self {
         let total_bytes = mmap.len();
         Self {
@@ -51,7 +49,6 @@ impl CorpusArena {
         }
     }
 
-    /// Creates a slab-backed arena from an existing byte buffer (useful for tests).
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         if bytes.is_empty() {
             return Self::empty();
@@ -63,7 +60,6 @@ impl CorpusArena {
         }
     }
 
-    /// Creates a slab-backed arena from pre-built byte slabs.
     pub fn from_slabs(slabs: Vec<Vec<u8>>) -> Self {
         let total_bytes: usize = slabs.iter().map(|s| s.len()).sum();
         Self {
@@ -83,22 +79,16 @@ impl CorpusArena {
         None
     }
 
-    /// Returns `true` if this arena is backed by a zero-copy OS `mmap`.
     #[inline]
     pub fn is_mmap(&self) -> bool {
         matches!(self.backing, ArenaBacking::Mmap(_))
     }
 
-    /// Ingests standard input (fd 0).
-    /// - If stdin is a regular file positioned at byte 0 with size > 0, maps it directly
-    ///   via `ReadOnlyMmap` (zero `read` syscalls, zero memory copies).
-    /// - Otherwise reads stdin into 4 MiB slabs strictly aligned on `delimiter` boundaries
-    ///   so no line/record is ever split across two slabs.
+    /// Ingests standard input (fd 0): maps regular files positioned at byte 0 via `ReadOnlyMmap`,
+    /// or otherwise reads into 4 MiB slabs aligned on `delimiter` boundaries.
     pub fn from_stdin(delimiter: u8) -> io::Result<Self> {
-        if fd_is_at_start(0) {
-            if let Some(mmap) = ReadOnlyMmap::from_raw_fd(0) {
-                return Ok(Self::from_mmap(mmap));
-            }
+        if let Some(arena) = Self::try_mmap_stdin() {
+            return Ok(arena);
         }
         let stdin = io::stdin();
         let locked = stdin.lock();
@@ -126,45 +116,14 @@ impl CorpusArena {
 
         loop {
             let mut buf = std::mem::take(&mut carry);
-            let mut target = base_target.max(buf.len().saturating_add(1));
-            if buf.capacity() < target {
-                buf.reserve(target - buf.len());
-            }
-
-            let mut hit_eof = false;
-            loop {
-                while buf.len() < target {
-                    let to_read = (target - buf.len()).min(read_buf.len());
-                    match reader.read(&mut read_buf[..to_read]) {
-                        Ok(0) => {
-                            hit_eof = true;
-                            break;
-                        }
-                        Ok(n) => {
-                            buf.extend_from_slice(&read_buf[..n]);
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) => return Err(e),
-                    }
-                }
-
-                if hit_eof {
-                    break;
-                }
-
-                if let Some(last_delim) = buf.iter().rposition(|&b| b == delimiter) {
-                    let split_at = last_delim + 1;
-                    if split_at < buf.len() {
-                        carry.extend_from_slice(&buf[split_at..]);
-                        buf.truncate(split_at);
-                    }
-                    break;
-                } else {
-                    // Single record exceeds current slab target: grow until delimiter or EOF.
-                    target = buf.len().saturating_add(base_target);
-                    buf.reserve(base_target);
-                }
-            }
+            let hit_eof = read_delimited_slab(
+                &mut reader,
+                delimiter,
+                base_target,
+                &mut read_buf,
+                &mut buf,
+                &mut carry,
+            )?;
 
             if !buf.is_empty() {
                 total_bytes += buf.len();
@@ -198,15 +157,7 @@ impl CorpusArena {
             let slab_id = slabs.len() as u32;
             total_bytes += batch.slab.len();
             slabs.push(batch.slab);
-            for (offset, len) in batch.spans {
-                spans.push(ItemSpan {
-                    slab_id,
-                    offset,
-                    len,
-                    index: next_index,
-                });
-                next_index = next_index.wrapping_add(1);
-            }
+            append_batch_spans(slab_id, batch.spans, &mut next_index, &mut spans);
         }
 
         (
@@ -233,16 +184,75 @@ impl CorpusArena {
         slabs.push(batch.slab);
 
         let mut out = Vec::with_capacity(batch.spans.len());
-        for (offset, len) in batch.spans {
-            out.push(ItemSpan {
-                slab_id,
-                offset,
-                len,
-                index: *next_index,
-            });
-            *next_index = next_index.wrapping_add(1);
-        }
+        append_batch_spans(slab_id, batch.spans, next_index, &mut out);
         out
+    }
+}
+
+#[inline]
+fn append_batch_spans(
+    slab_id: u32,
+    batch_spans: Vec<(u32, u32)>,
+    next_index: &mut u32,
+    out: &mut Vec<ItemSpan>,
+) {
+    for (offset, len) in batch_spans {
+        out.push(ItemSpan {
+            slab_id,
+            offset,
+            len,
+            index: *next_index,
+        });
+        *next_index = next_index.wrapping_add(1);
+    }
+}
+
+/// Reads the next `delimiter`-aligned slab from `reader` into `slab`, carrying any incomplete
+/// trailing record across calls in `carry`.
+///
+/// Preconditions: `slab` holds any carry bytes from the previous call (which contain no
+/// `delimiter`), and `carry` is empty on entry.
+///
+/// Returns `Ok(true)` if EOF was reached, or `Ok(false)` if more input may remain. Retries
+/// `EINTR` transparently and grows `slab` past `slab_target` when a single record exceeds it.
+pub fn read_delimited_slab<R: Read>(
+    reader: &mut R,
+    delimiter: u8,
+    slab_target: usize,
+    read_buf: &mut [u8],
+    slab: &mut Vec<u8>,
+    carry: &mut Vec<u8>,
+) -> io::Result<bool> {
+    let base_target = slab_target.max(1);
+    let mut target = base_target.max(slab.len().saturating_add(1));
+    if slab.capacity() < target {
+        slab.reserve(target - slab.len());
+    }
+
+    loop {
+        while slab.len() < target {
+            let to_read = (target - slab.len()).min(read_buf.len());
+            match reader.read(&mut read_buf[..to_read]) {
+                Ok(0) => return Ok(true),
+                Ok(n) => slab.extend_from_slice(&read_buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+
+        // Split on the last delimiter so neither a record nor a UTF-8 sequence crosses slabs.
+        if let Some(last_delim) = crate::matcher::simd::rfind_byte(slab, delimiter) {
+            let split_at = last_delim + 1;
+            if split_at < slab.len() {
+                carry.extend_from_slice(&slab[split_at..]);
+                slab.truncate(split_at);
+            }
+            return Ok(false);
+        }
+
+        // Single record exceeds current slab target: grow until delimiter or EOF.
+        target = slab.len().saturating_add(base_target);
+        slab.reserve(base_target);
     }
 }
 
@@ -271,12 +281,8 @@ impl CorpusStore for CorpusArena {
     fn slab_bytes(&self, slab_id: usize) -> &[u8] {
         match &self.backing {
             ArenaBacking::Mmap(m) => {
-                debug_assert_eq!(slab_id, 0);
-                if slab_id == 0 {
-                    m.as_slice()
-                } else {
-                    &[]
-                }
+                assert_eq!(slab_id, 0, "mmap-backed corpus has only slab 0");
+                m.as_slice()
             }
             ArenaBacking::Slabs(v) => &v[slab_id],
         }

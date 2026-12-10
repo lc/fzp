@@ -5,21 +5,13 @@
 
 #[inline]
 pub(super) fn scalar_is_all_ascii(bytes: &[u8]) -> bool {
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in chunks.by_ref() {
-        let word = u64::from_ne_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
-        if (word & 0x8080_8080_8080_8080) != 0 {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        if (u64::from_ne_bytes(*chunk) & 0x8080_8080_8080_8080) != 0 {
             return false;
         }
     }
-    for &b in chunks.remainder() {
-        if b >= 0x80 {
-            return false;
-        }
-    }
-    true
+    remainder.iter().all(|&b| b < 0x80)
 }
 
 #[inline]

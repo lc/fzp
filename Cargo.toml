@@ -2,6 +2,7 @@
 name = "fzp"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.88"
 description = "Fast, standalone fzf-compatible fuzzy finder in pure Rust"
 license = "MIT"
 

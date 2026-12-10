@@ -27,7 +27,7 @@ fn trim_ascii_end_idx(bytes: &[u8]) -> usize {
 /// Boolean ASCII existence check: returns `true` iff `term` matches ASCII `text`,
 /// without running DP or computing bonuses.
 ///
-/// Used for negated terms (`!foo`, `!'foo`) and multi-clause Phase-1 prefiltering.
+/// Used for negated terms (`!foo`, `!'foo`) and multi-clause existence prefiltering.
 #[inline]
 pub(super) fn term_exists_ascii(term: &Term, text: &[u8]) -> bool {
     let cs = term.case_sensitive;
@@ -39,11 +39,7 @@ pub(super) fn term_exists_ascii(term: &Term, text: &[u8]) -> bool {
     let m = pat.len();
     let n = text.len();
     if m == 0 {
-        return if term.kind == TermKind::Equal {
-            text.iter().all(|b| b.is_ascii_whitespace())
-        } else {
-            true
-        };
+        return true;
     }
     if m > n {
         return false;
@@ -297,15 +293,11 @@ pub(super) fn equal_match_ascii(
     };
     let m = pat.len();
     if m == 0 {
-        return if text.iter().all(|b| b.is_ascii_whitespace()) {
-            Some(TermMatch {
-                score: 0,
-                begin: 0,
-                end: 0,
-            })
-        } else {
-            None
-        };
+        return Some(TermMatch {
+            score: 0,
+            begin: 0,
+            end: 0,
+        });
     }
     let start = if pat[0].is_ascii_whitespace() {
         0

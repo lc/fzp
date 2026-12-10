@@ -1,11 +1,12 @@
 #![cfg(target_os = "macos")]
 
 use std::ffi::{c_char, c_int, c_void};
-use std::io;
-use std::mem::MaybeUninit;
 
 use crate::domain::DirEntryKind;
 use crate::ports::{DirBatchStatus, DirHandle, OsDirReader, StatInfo};
+use crate::walker::os_posix::{
+    impl_posix_common_dir_methods, mode_to_kind, read_dirent_batch, DirentLayout,
+};
 
 // Verified macOS ARM64 / x86_64 (64-bit inode) ABI constants.
 const O_RDONLY: c_int = 0x0;
@@ -18,16 +19,6 @@ const AT_SYMLINK_NOFOLLOW: c_int = 0x0020;
 
 const RLIMIT_NOFILE: c_int = 8;
 const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
-
-const DT_UNKNOWN: u8 = 0;
-const DT_DIR: u8 = 4;
-const DT_REG: u8 = 8;
-const DT_LNK: u8 = 10;
-
-const S_IFMT: u16 = 0o170000;
-const S_IFDIR: u16 = 0o040000;
-const S_IFREG: u16 = 0o100000;
-const S_IFLNK: u16 = 0o120000;
 
 /// Offsets inside macOS `struct dirent` (sizeof = 1048):
 /// `d_ino`: 0 (u64), `d_seekoff`: 8 (u64), `d_reclen`: 16 (u16),
@@ -70,28 +61,16 @@ struct Stat {
     st_qspare: [i64; 2],
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Rlimit {
-    rlim_cur: u64,
-    rlim_max: u64,
-}
-
-// Compile-time ABI layout verification against measured macOS headers.
+// Compile-time ABI layout verification against macOS headers.
 const _: () = {
     assert!(std::mem::size_of::<Stat>() == 144);
     assert!(std::mem::offset_of!(Stat, st_dev) == 0);
     assert!(std::mem::offset_of!(Stat, st_mode) == 4);
     assert!(std::mem::offset_of!(Stat, st_ino) == 8);
     assert!(std::mem::offset_of!(Stat, st_size) == 96);
-    assert!(std::mem::size_of::<Rlimit>() == 16);
 };
 
 extern "C" {
-    fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
-    fn openat(fd: c_int, path: *const c_char, oflag: c_int, ...) -> c_int;
-    fn close(fd: c_int) -> c_int;
-
     fn __getdirentries64(fd: c_int, buf: *mut c_void, bufsize: usize, position: *mut i64) -> isize;
 
     #[cfg_attr(target_arch = "x86_64", link_name = "stat$INODE64")]
@@ -106,8 +85,6 @@ extern "C" {
     #[cfg_attr(target_arch = "x86_64", link_name = "fstatat$INODE64")]
     fn fstatat(fd: c_int, path: *const c_char, buf: *mut Stat, flag: c_int) -> c_int;
 
-    fn getrlimit(resource: c_int, rlp: *mut Rlimit) -> c_int;
-
     fn sysctlbyname(
         name: *const c_char,
         oldp: *mut c_void,
@@ -119,63 +96,12 @@ extern "C" {
     fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: c_int) -> c_int;
 }
 
-/// Stack-buffered NUL-termination helper for paths < 1024 bytes.
-/// Returns `None` if `path` contains an interior NUL byte.
-#[inline]
-fn with_c_path<R>(path: &[u8], f: impl FnOnce(*const c_char) -> R) -> Option<R> {
-    if path.contains(&0) {
-        return None;
-    }
-    if path.len() < 1024 {
-        let mut stack_buf = MaybeUninit::<[u8; 1024]>::uninit();
-        let ptr = stack_buf.as_mut_ptr() as *mut u8;
-        // SAFETY: `path.len() < 1024`, so copying `path.len()` bytes + 1 NUL byte
-        // stays strictly within the 1024-byte stack buffer.
-        unsafe {
-            std::ptr::copy_nonoverlapping(path.as_ptr(), ptr, path.len());
-            *ptr.add(path.len()) = 0;
-        }
-        Some(f(ptr as *const c_char))
-    } else {
-        let mut heap_buf = Vec::with_capacity(path.len() + 1);
-        heap_buf.extend_from_slice(path);
-        heap_buf.push(0);
-        Some(f(heap_buf.as_ptr() as *const c_char))
-    }
-}
-
-#[inline]
-fn is_eintr() -> bool {
-    io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
-}
-
-#[inline]
-fn mode_to_kind(st_mode: u16) -> DirEntryKind {
-    match st_mode & S_IFMT {
-        S_IFREG => DirEntryKind::File,
-        S_IFDIR => DirEntryKind::Dir,
-        S_IFLNK => DirEntryKind::Symlink,
-        _ => DirEntryKind::Other,
-    }
-}
-
-#[inline]
-fn dtype_to_kind(d_type: u8) -> DirEntryKind {
-    match d_type {
-        DT_REG => DirEntryKind::File,
-        DT_DIR => DirEntryKind::Dir,
-        DT_LNK => DirEntryKind::Symlink,
-        DT_UNKNOWN => DirEntryKind::Unknown,
-        _ => DirEntryKind::Other,
-    }
-}
-
 #[inline]
 fn stat_to_info(st: &Stat) -> StatInfo {
     StatInfo {
         dev: st.st_dev as u32 as u64,
         ino: st.st_ino,
-        kind: mode_to_kind(st.st_mode),
+        kind: mode_to_kind(st.st_mode as u32),
     }
 }
 
@@ -212,6 +138,8 @@ fn query_perflevel0_physicalcpu() -> Option<usize> {
     const NAME: &[u8] = b"hw.perflevel0.physicalcpu\0";
     let mut val: c_int = 0;
     let mut len: usize = std::mem::size_of::<c_int>();
+    // SAFETY: `NAME` is static and NUL-terminated; `val` and `len` are valid stack
+    // pointers matching `sizeof(c_int)`, and `newp` is null (`newlen == 0`) for read-only query.
     let ret = unsafe {
         sysctlbyname(
             NAME.as_ptr() as *const c_char,
@@ -229,43 +157,18 @@ fn query_perflevel0_physicalcpu() -> Option<usize> {
 }
 
 impl OsDirReader for DarwinDirReader {
-    fn open_dir(&self, path: &[u8]) -> Option<DirHandle> {
-        let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK;
-        let fd = with_c_path(path, |cpath| loop {
-            let fd = unsafe { open(cpath, flags) };
-            if fd >= 0 || !is_eintr() {
-                return fd;
-            }
-        })?;
-        if fd >= 0 {
-            Some(DirHandle(fd as i64))
-        } else {
-            None
-        }
-    }
-
-    fn open_child_dir(&self, parent: DirHandle, child_name: &[u8]) -> Option<DirHandle> {
-        let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
-        let pfd = parent.0 as c_int;
-        let fd = with_c_path(child_name, |cpath| loop {
-            let fd = unsafe { openat(pfd, cpath, flags) };
-            if fd >= 0 || !is_eintr() {
-                return fd;
-            }
-        })?;
-        if fd >= 0 {
-            Some(DirHandle(fd as i64))
-        } else {
-            None
-        }
-    }
-
-    fn close_dir(&self, handle: DirHandle) {
-        // Do NOT retry close() on EINTR on Darwin/POSIX; the FD is already released.
-        unsafe {
-            let _ = close(handle.0 as c_int);
-        }
-    }
+    impl_posix_common_dir_methods!(
+        open_flags: O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK,
+        child_flags: O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+        at_nofollow: AT_SYMLINK_NOFOLLOW,
+        rlimit_nofile: RLIMIT_NOFILE,
+        fallback_rlimit: 256,
+        fstatat: fstatat,
+        stat: stat,
+        lstat: lstat,
+        fstat: fstat,
+        to_info: stat_to_info,
+    );
 
     fn read_dir_batch(
         &self,
@@ -274,138 +177,32 @@ impl OsDirReader for DarwinDirReader {
         pos: &mut i64,
         on_entry: &mut dyn FnMut(&[u8], DirEntryKind),
     ) -> DirBatchStatus {
-        let fd = handle.0 as c_int;
-        let n = loop {
-            let n = unsafe {
-                __getdirentries64(
-                    fd,
-                    buf.as_mut_ptr() as *mut c_void,
-                    buf.len(),
-                    pos as *mut i64,
-                )
-            };
-            if n >= 0 || !is_eintr() {
-                break n;
-            }
+        const LAYOUT: DirentLayout = DirentLayout {
+            header_len: DIRENT_HEADER_LEN,
+            off_ino: DIRENT_OFF_INO,
+            off_reclen: DIRENT_OFF_RECLEN,
+            off_type: DIRENT_OFF_TYPE,
+            off_name: DIRENT_OFF_NAME,
+            off_namlen: Some(DIRENT_OFF_NAMLEN),
         };
-
-        if n < 0 {
-            return DirBatchStatus::Error;
-        }
-        if n == 0 {
-            return DirBatchStatus::Eof;
-        }
-
-        let filled = (n as usize).min(buf.len());
-        let mut off = 0usize;
-
-        while off + DIRENT_HEADER_LEN <= filled {
-            let d_ino = u64::from_ne_bytes([
-                buf[off + DIRENT_OFF_INO],
-                buf[off + DIRENT_OFF_INO + 1],
-                buf[off + DIRENT_OFF_INO + 2],
-                buf[off + DIRENT_OFF_INO + 3],
-                buf[off + DIRENT_OFF_INO + 4],
-                buf[off + DIRENT_OFF_INO + 5],
-                buf[off + DIRENT_OFF_INO + 6],
-                buf[off + DIRENT_OFF_INO + 7],
-            ]);
-            let d_reclen = u16::from_ne_bytes([
-                buf[off + DIRENT_OFF_RECLEN],
-                buf[off + DIRENT_OFF_RECLEN + 1],
-            ]) as usize;
-            let d_namlen = u16::from_ne_bytes([
-                buf[off + DIRENT_OFF_NAMLEN],
-                buf[off + DIRENT_OFF_NAMLEN + 1],
-            ]) as usize;
-            let d_type = buf[off + DIRENT_OFF_TYPE];
-
-            if d_reclen < DIRENT_HEADER_LEN || off + d_reclen > filled {
-                break;
-            }
-
-            if d_ino != 0 {
-                let max_name = d_reclen - DIRENT_OFF_NAME;
-                let name_len = d_namlen.min(max_name);
-                let name = &buf[off + DIRENT_OFF_NAME..off + DIRENT_OFF_NAME + name_len];
-                if !name.is_empty() && name != b"." && name != b".." {
-                    on_entry(name, dtype_to_kind(d_type));
-                }
-            }
-
-            off += d_reclen;
-        }
-
-        DirBatchStatus::More
-    }
-
-    fn stat_entry(
-        &self,
-        parent: Option<DirHandle>,
-        path_or_name: &[u8],
-        follow: bool,
-    ) -> Option<StatInfo> {
-        let mut st = MaybeUninit::<Stat>::uninit();
-        let ret = with_c_path(path_or_name, |cpath| loop {
-            let rc = match parent {
-                Some(dir_h) => {
-                    let flag = if follow { 0 } else { AT_SYMLINK_NOFOLLOW };
-                    unsafe { fstatat(dir_h.0 as c_int, cpath, st.as_mut_ptr(), flag) }
-                }
-                None => {
-                    if follow {
-                        unsafe { stat(cpath, st.as_mut_ptr()) }
-                    } else {
-                        unsafe { lstat(cpath, st.as_mut_ptr()) }
-                    }
-                }
-            };
-            if rc == 0 || !is_eintr() {
-                return rc;
-            }
-        })?;
-        if ret == 0 {
-            // SAFETY: syscall succeeded and initialized `st`.
-            let st = unsafe { st.assume_init() };
-            Some(stat_to_info(&st))
-        } else {
-            None
-        }
-    }
-
-    fn stat_open_dir(&self, handle: DirHandle) -> Option<StatInfo> {
-        let mut st = MaybeUninit::<Stat>::uninit();
         let fd = handle.0 as c_int;
-        let ret = loop {
-            let rc = unsafe { fstat(fd, st.as_mut_ptr()) };
-            if rc == 0 || !is_eintr() {
-                break rc;
-            }
-        };
-        if ret == 0 {
-            // SAFETY: `fstat` succeeded and initialized `st`.
-            let st = unsafe { st.assume_init() };
-            Some(stat_to_info(&st))
-        } else {
-            None
-        }
+        read_dirent_batch(
+            buf,
+            LAYOUT,
+            |dst| {
+                // SAFETY: `dst` is an exclusively borrowed writable slice of `dst.len()` bytes
+                // and `pos` is a valid aligned `&mut i64` cookie for `__getdirentries64`.
+                unsafe {
+                    __getdirentries64(fd, dst.as_mut_ptr() as *mut c_void, dst.len(), pos as *mut i64)
+                }
+            },
+            on_entry,
+        )
     }
 
     fn recommended_walker_threads(&self) -> usize {
         // Cap walker concurrency at W <= 5 to avoid XNU VFS/APFS lock contention on Apple Silicon.
         self.p_cores.clamp(1, 5)
-    }
-
-    fn fd_depth_budget(&self, walker_threads: usize) -> usize {
-        let mut rl = MaybeUninit::<Rlimit>::uninit();
-        let cur = if unsafe { getrlimit(RLIMIT_NOFILE, rl.as_mut_ptr()) } == 0 {
-            unsafe { rl.assume_init().rlim_cur }
-        } else {
-            256
-        };
-        let usable = cur.saturating_sub(64);
-        let per_worker = usable / (walker_threads.max(1) as u64);
-        per_worker.clamp(1, 64) as usize
     }
 
     fn read_buffer_size(&self) -> usize {
@@ -414,6 +211,8 @@ impl OsDirReader for DarwinDirReader {
     }
 
     fn configure_worker_thread(&self) {
+        // SAFETY: `pthread_set_qos_class_self_np` adjusts only the calling thread's QoS
+        // scheduling hint and touches no Rust memory.
         unsafe {
             let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         }

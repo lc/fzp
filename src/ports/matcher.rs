@@ -2,7 +2,7 @@ use crate::domain::{
     MatchTrace, QueryPlan, RefinementRelation, ScoreScheme, SearchConfig, Term, TermMatch,
 };
 
-/// Opaque reusable scratch workspace owned per thread to avoid per-item heap allocations.
+/// Reusable scratch workspace owned per thread to avoid per-item heap allocations.
 #[derive(Debug, Default)]
 pub struct MatcherScratch {
     pub bonus: Vec<i16>,
@@ -44,9 +44,17 @@ pub trait QueryCompiler: Send + Sync {
     fn refinement_relation(&self, prev: &QueryPlan, next: &QueryPlan) -> RefinementRelation;
 }
 
+/// Slab slice and per-line `(offset, len, is_ascii)` descriptors passed to
+/// `PlanEvaluator::eval_lines_batch`.
+#[derive(Debug, Clone, Copy)]
+pub struct LineBatch<'a> {
+    pub slab: &'a [u8],
+    pub lines: &'a [(u32, u32, bool)],
+}
+
 /// Evaluates individual terms and compiled query plans against candidate text.
 pub trait PlanEvaluator: Send + Sync {
-    /// Evaluates a single non-inverted term (fast path, no position traceback).
+    /// Evaluates a single term without applying `term.inverse` (fast path, no position traceback).
     fn match_term(
         &self,
         term: &Term,
@@ -81,26 +89,30 @@ pub trait PlanEvaluator: Send + Sync {
         self.eval_plan(plan, text, scheme, scratch)
     }
 
-    /// Evaluates a batch of lines `(offset, len, is_ascii)` inside `slab`, appending
+    /// Evaluates a batch of lines `(offset, len, is_ascii)` inside `batch.slab`, appending
     /// `(line_idx_in_batch, TermMatch)` to `out` in strictly ascending `line_idx_in_batch` order.
     /// Implementations may score multiple lines concurrently using SIMD batching.
     fn eval_lines_batch(
         &self,
         plan: &QueryPlan,
-        slab: &[u8],
-        lines: &[(u32, u32, bool)],
+        batch: LineBatch<'_>,
         scheme: ScoreScheme,
         needs_span: bool,
         scratch: &mut MatcherScratch,
         out: &mut Vec<(usize, TermMatch)>,
     ) {
         out.clear();
-        for (idx, &(off, len, is_ascii)) in lines.iter().enumerate() {
+        for (idx, &(off, len, is_ascii)) in batch.lines.iter().enumerate() {
             let start = off as usize;
             let end = start + len as usize;
-            if let Some(tm) =
-                self.eval_plan_hint(plan, &slab[start..end], scheme, is_ascii, needs_span, scratch)
-            {
+            if let Some(tm) = self.eval_plan_hint(
+                plan,
+                &batch.slab[start..end],
+                scheme,
+                is_ascii,
+                needs_span,
+                scratch,
+            ) {
                 out.push((idx, tm));
             }
         }
@@ -120,8 +132,8 @@ pub trait PlanEvaluator: Send + Sync {
 /// Stored inline (small stack/vec footprint) so directory traversal pays O(|dirname|) per dir.
 #[derive(Debug, Clone)]
 pub struct PrefixState {
-    /// For each tracked term slot: progress `k(D) in [0..=m]` for fuzzy subsequence terms,
-    /// or `0/1` flag for substring/prefix/negated terms.
+    /// Per-slot state packed for all tracked terms: progress `k(D) in [0..=m]` for fuzzy terms,
+    /// `0/1` for exact/prefix/negated terms, or `u16::MAX` when tainted by non-ASCII bytes.
     pub progress: Vec<u16>,
     /// Length of the directory prefix (including trailing `/`) represented by this state.
     pub prefix_len: usize,

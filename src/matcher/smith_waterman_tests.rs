@@ -85,9 +85,9 @@ fn exact_fzf_v2_scores_and_trace_consistency() {
     assert_eq!((pt.score, pt.begin, pt.end), (p.score, 12, 15));
     assert_eq!(pt.positions, vec![12, 13, 14]);
 
-    // 6. `fzf v0.70.0` Phase 4 `withPos` row-0 walk-left (`s1 < prev_h` and `s1 == prev_h`):
-    //    - k = 13: `H0[16] = 17 > H0[17] = 16` -> walks left to col 1 (`/s...`)
-    //    - k = 14: `H0[17] = 16 == H0[18] = 16`, `preferMatch = true` -> stops at col 18 (`isrc`)
+    // `fzf v0.70.0` matrix backtrace row-0 walk-left (`s1 < left_h` and `s1 == left_h`):
+    // - k = 13: `H0[16] = 17 > H0[17] = 16` -> walks left to col 1 (`/s...`)
+    // - k = 14: `H0[17] = 16 == H0[18] = 16`, `preferMatch = true` -> stops at col 18 (`isrc`)
     let k13 = eval("src", "/s1111111111111/isrc", ScoreScheme::Path).unwrap();
     let k13_tr = trace("src", "/s1111111111111/isrc", ScoreScheme::Path).unwrap();
     assert_eq!(k13.score, 56);

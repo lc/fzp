@@ -264,12 +264,8 @@ impl PrefixPruner for AutomatonPrefixPruner {
             });
         }
 
-        let parent_tainted = parent
-            .progress
-            .get(self.taint_slot())
-            .copied()
-            .unwrap_or(1)
-            != 0;
+        let has_state = parent.progress.len() > self.taint_slot();
+        let parent_tainted = !has_state || parent.progress[self.taint_slot()] != 0;
         let dir_ascii = simd::is_all_ascii(dir_name);
         let ascii_ok = !parent_tainted && dir_ascii;
 
@@ -279,7 +275,11 @@ impl PrefixPruner for AutomatonPrefixPruner {
         for (slot, rule) in self.rules.iter().enumerate() {
             let pat = &rule.pattern;
             let cs = rule.case_sensitive;
-            let prev_k = parent.progress.get(slot).copied().unwrap_or(0) as usize;
+            let prev_k = if has_state {
+                parent.progress[slot] as usize
+            } else {
+                0
+            };
 
             match rule.kind {
                 TrackedRuleKind::PosFuzzy => {
@@ -367,33 +367,51 @@ impl PrefixPruner for AutomatonPrefixPruner {
 
     #[inline]
     fn may_match_file(&self, dir_state: &PrefixState, filename: &[u8]) -> bool {
+        self.may_match_entry::<false>(dir_state, filename)
+    }
+
+    #[inline]
+    fn may_match_dir_self(&self, dir_state: &PrefixState, dirname: &[u8]) -> bool {
+        self.may_match_entry::<true>(dir_state, dirname)
+    }
+}
+
+impl AutomatonPrefixPruner {
+    #[inline(always)]
+    fn may_match_entry<const IS_DIR: bool>(&self, dir_state: &PrefixState, name: &[u8]) -> bool {
         if self.rules.is_empty() {
             return true;
         }
-        let dir_tainted = dir_state
-            .progress
-            .get(self.taint_slot())
-            .copied()
-            .unwrap_or(1)
-            != 0;
-        let file_ascii = simd::is_all_ascii(filename);
-        let pos_ascii_ok = !dir_tainted && file_ascii;
+        let has_state = dir_state.progress.len() > self.taint_slot();
+        let dir_tainted = !has_state || dir_state.progress[self.taint_slot()] != 0;
+        let pos_ascii_ok = !dir_tainted && simd::is_all_ascii(name);
 
         for (slot, rule) in self.rules.iter().enumerate() {
             let pat = &rule.pattern;
             let cs = rule.case_sensitive;
-            let k = dir_state.progress.get(slot).copied().unwrap_or(0) as usize;
+            let k = if has_state {
+                dir_state.progress[slot] as usize
+            } else {
+                0
+            };
 
             match rule.kind {
                 TrackedRuleKind::PosFuzzy => {
                     if pos_ascii_ok && k < pat.len() {
-                        if simd::subsequence_advance_ascii(filename, pat, cs, k) < pat.len() {
+                        let k1 = simd::subsequence_advance_ascii(name, pat, cs, k);
+                        let k_final = if IS_DIR {
+                            // Sound whether walker emits `prefix/dirname` or `prefix/dirname/`.
+                            simd::subsequence_advance_ascii(b"/", pat, cs, k1)
+                        } else {
+                            k1
+                        };
+                        if k_final < pat.len() {
                             return false;
                         }
                     }
                 }
                 TrackedRuleKind::PosExactNoSlash => {
-                    if pos_ascii_ok && k == 0 && simd::find_subslice(filename, pat, cs).is_none() {
+                    if pos_ascii_ok && k == 0 && simd::find_subslice(name, pat, cs).is_none() {
                         return false;
                     }
                 }
@@ -401,11 +419,20 @@ impl PrefixPruner for AutomatonPrefixPruner {
                     if pos_ascii_ok && k < pat.len() {
                         let rem_pat = &pat[k..];
                         let eff = if k == 0 && !rule.starts_with_ws {
-                            trim_ascii_start(filename)
+                            trim_ascii_start(name)
                         } else {
-                            filename
+                            name
                         };
-                        if eff.len() < rem_pat.len()
+                        if IS_DIR {
+                            let cmp_len = eff.len().min(rem_pat.len());
+                            if !simd::eq_bytes(&eff[..cmp_len], &rem_pat[..cmp_len], cs) {
+                                return false;
+                            }
+                            // Allow at most 1 trailing `/` character beyond `dirname`.
+                            if eff.len() + 1 < rem_pat.len() {
+                                return false;
+                            }
+                        } else if eff.len() < rem_pat.len()
                             || !simd::eq_bytes(&eff[..rem_pat.len()], rem_pat, cs)
                         {
                             return false;
@@ -416,14 +443,19 @@ impl PrefixPruner for AutomatonPrefixPruner {
                     if pos_ascii_ok {
                         let rem_pat = &pat[k..];
                         let mut eff = if k == 0 && !rule.starts_with_ws {
-                            trim_ascii_start(filename)
+                            trim_ascii_start(name)
                         } else {
-                            filename
+                            name
                         };
                         if !rule.ends_with_ws {
                             eff = trim_ascii_end(eff);
                         }
-                        if eff.len() != rem_pat.len() || !simd::eq_bytes(eff, rem_pat, cs) {
+                        if IS_DIR {
+                            // Conservative for dir self (walker emits a trailing `/`).
+                            if eff.len() > rem_pat.len() {
+                                return false;
+                            }
+                        } else if eff.len() != rem_pat.len() || !simd::eq_bytes(eff, rem_pat, cs) {
                             return false;
                         }
                     }
@@ -431,9 +463,9 @@ impl PrefixPruner for AutomatonPrefixPruner {
                 TrackedRuleKind::PosSuffixNoSlash => {
                     if pos_ascii_ok {
                         let eff = if rule.ends_with_ws {
-                            filename
+                            name
                         } else {
-                            trim_ascii_end(filename)
+                            trim_ascii_end(name)
                         };
                         if eff.len() < pat.len()
                             || !simd::eq_bytes(&eff[eff.len() - pat.len()..], pat, cs)
@@ -443,21 +475,22 @@ impl PrefixPruner for AutomatonPrefixPruner {
                     }
                 }
                 TrackedRuleKind::NegFuzzy => {
-                    if simd::subsequence_advance_ascii(filename, pat, cs, k) == pat.len() {
+                    // For dirs, only reject if matched without requiring a trailing `/`.
+                    if simd::subsequence_advance_ascii(name, pat, cs, k) == pat.len() {
                         return false;
                     }
                 }
                 TrackedRuleKind::NegExact => {
-                    if simd::find_subslice(filename, pat, cs).is_some() {
+                    if simd::find_subslice(name, pat, cs).is_some() {
                         return false;
                     }
                 }
                 TrackedRuleKind::NegPrefix => {
                     if pos_ascii_ok && dir_state.prefix_len == 0 {
                         let eff = if rule.starts_with_ws {
-                            filename
+                            name
                         } else {
-                            trim_ascii_start(filename)
+                            trim_ascii_start(name)
                         };
                         if eff.len() >= pat.len() && simd::eq_bytes(&eff[..pat.len()], pat, cs) {
                             return false;
@@ -465,11 +498,13 @@ impl PrefixPruner for AutomatonPrefixPruner {
                     }
                 }
                 TrackedRuleKind::NegSuffixNoSlash => {
-                    if pos_ascii_ok {
+                    // Conservative for dir self because an emitted trailing `/` prevents
+                    // a non-slash suffix from matching.
+                    if !IS_DIR && pos_ascii_ok {
                         let eff = if rule.ends_with_ws {
-                            filename
+                            name
                         } else {
-                            trim_ascii_end(filename)
+                            trim_ascii_end(name)
                         };
                         if eff.len() >= pat.len()
                             && simd::eq_bytes(&eff[eff.len() - pat.len()..], pat, cs)
@@ -481,119 +516,6 @@ impl PrefixPruner for AutomatonPrefixPruner {
             }
         }
 
-        true
-    }
-
-    #[inline]
-    fn may_match_dir_self(&self, dir_state: &PrefixState, dirname: &[u8]) -> bool {
-        if self.rules.is_empty() {
-            return true;
-        }
-        let dir_tainted = dir_state
-            .progress
-            .get(self.taint_slot())
-            .copied()
-            .unwrap_or(1)
-            != 0;
-        let name_ascii = simd::is_all_ascii(dirname);
-        let pos_ascii_ok = !dir_tainted && name_ascii;
-
-        for (slot, rule) in self.rules.iter().enumerate() {
-            let pat = &rule.pattern;
-            let cs = rule.case_sensitive;
-            let k = dir_state.progress.get(slot).copied().unwrap_or(0) as usize;
-
-            match rule.kind {
-                TrackedRuleKind::PosFuzzy => {
-                    if pos_ascii_ok && k < pat.len() {
-                        // Sound whether walker emits `prefix/dirname` or `prefix/dirname/`:
-                        let k1 = simd::subsequence_advance_ascii(dirname, pat, cs, k);
-                        let k2 = simd::subsequence_advance_ascii(b"/", pat, cs, k1);
-                        if k2 < pat.len() {
-                            return false;
-                        }
-                    }
-                }
-                TrackedRuleKind::PosExactNoSlash => {
-                    if pos_ascii_ok && k == 0 && simd::find_subslice(dirname, pat, cs).is_none() {
-                        return false;
-                    }
-                }
-                TrackedRuleKind::PosPrefix => {
-                    if pos_ascii_ok && k < pat.len() {
-                        let rem_pat = &pat[k..];
-                        let eff = if k == 0 && !rule.starts_with_ws {
-                            trim_ascii_start(dirname)
-                        } else {
-                            dirname
-                        };
-                        let cmp_len = eff.len().min(rem_pat.len());
-                        if !simd::eq_bytes(&eff[..cmp_len], &rem_pat[..cmp_len], cs) {
-                            return false;
-                        }
-                        // Allow at most 1 trailing `/` character beyond `dirname`
-                        if eff.len() + 1 < rem_pat.len() {
-                            return false;
-                        }
-                    }
-                }
-                TrackedRuleKind::PosEqual => {
-                    // Conservative for dir self (might have optional trailing `/`)
-                    if pos_ascii_ok {
-                        let rem_pat = &pat[k..];
-                        let eff = if k == 0 && !rule.starts_with_ws {
-                            trim_ascii_start(dirname)
-                        } else {
-                            dirname
-                        };
-                        if eff.len() > rem_pat.len() {
-                            return false;
-                        }
-                    }
-                }
-                TrackedRuleKind::PosSuffixNoSlash => {
-                    if pos_ascii_ok {
-                        let eff = if rule.ends_with_ws {
-                            dirname
-                        } else {
-                            trim_ascii_end(dirname)
-                        };
-                        if eff.len() < pat.len()
-                            || !simd::eq_bytes(&eff[eff.len() - pat.len()..], pat, cs)
-                        {
-                            return false;
-                        }
-                    }
-                }
-                TrackedRuleKind::NegFuzzy => {
-                    // Only reject if matched without requiring a trailing `/`.
-                    if simd::subsequence_advance_ascii(dirname, pat, cs, k) == pat.len() {
-                        return false;
-                    }
-                }
-                TrackedRuleKind::NegExact => {
-                    if simd::find_subslice(dirname, pat, cs).is_some() {
-                        return false;
-                    }
-                }
-                TrackedRuleKind::NegPrefix => {
-                    if pos_ascii_ok && dir_state.prefix_len == 0 {
-                        let eff = if rule.starts_with_ws {
-                            dirname
-                        } else {
-                            trim_ascii_start(dirname)
-                        };
-                        if eff.len() >= pat.len() && simd::eq_bytes(&eff[..pat.len()], pat, cs) {
-                            return false;
-                        }
-                    }
-                }
-                TrackedRuleKind::NegSuffixNoSlash => {
-                    // Conservative for dir self because an emitted trailing `/` prevents
-                    // a non-slash suffix from matching.
-                }
-            }
-        }
         true
     }
 }

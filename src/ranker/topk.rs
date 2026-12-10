@@ -1,21 +1,19 @@
-//! O(K) histogram + 3-way partition top-K ranker for instant TUI viewport rendering.
+//! O(N) histogram + 3-way partition top-K ranker for TUI viewport rendering.
 
 use crate::domain::{ScoredItem, TiebreakCriterion};
-use crate::ports::ResultRanker;
-use crate::ranker::bucket::{bucket_sort_descending, BucketRanker};
+use crate::ranker::bucket::bucket_sort_descending;
 use crate::ranker::scatter::{DIRECT_SORT_THRESHOLD, MAX_BUCKET_SPAN};
 use crate::ranker::{compare_scored_items, compare_tiebreaks_only};
 
-/// Specialized O(K) top-K ranker implementing `ResultRanker`.
-///
-/// For `rank_top_k`, builds a single-pass score histogram to locate the exact cutoff score
-/// covering the top `k` items, partitions `items` in-place via Dutch National Flag into
-/// `[> cutoff | == cutoff | < cutoff]`, sorts only `> cutoff`, and uses `select_nth_unstable_by`
-/// on the `== cutoff` boundary bucket, avoiding sorting lower-scoring items outside the viewport.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct TopKRanker;
+/// Re-export of `BucketRanker`, which implements `rank_top_k` via `rank_top_k_histogram`.
+pub use crate::ranker::bucket::BucketRanker as TopKRanker;
 
-/// Core O(K) histogram + 3-way partition top-K implementation shared by `BucketRanker` and `TopKRanker`.
+/// Core O(N) histogram + 3-way partition top-K selection.
+///
+/// Builds a single-pass score histogram to locate the exact cutoff score covering the top `k`
+/// items, partitions `items` in-place via Dutch National Flag into
+/// `[> cutoff | == cutoff | < cutoff]`, sorts only `> cutoff`, and uses `select_nth_unstable_by`
+/// on the `== cutoff` boundary bucket, leaving lower-scoring items outside the viewport unsorted.
 pub(crate) fn rank_top_k_histogram(
     items: &mut [ScoredItem],
     k: usize,
@@ -49,7 +47,6 @@ pub(crate) fn rank_top_k_histogram(
         return n;
     }
 
-    // Pass 1: find `[min_score, max_score]` in O(K).
     let mut min_score = items[0].score;
     let mut max_score = items[0].score;
     for item in &items[1..] {
@@ -74,7 +71,6 @@ pub(crate) fn rank_top_k_histogram(
         return n;
     }
 
-    // Pass 2: build descending score histogram in O(K).
     let num_buckets = (span as usize) + 1;
     let max_i64 = max_score as i64;
     let mut counts = vec![0usize; num_buckets];
@@ -83,7 +79,6 @@ pub(crate) fn rank_top_k_histogram(
         counts[b] += 1;
     }
 
-    // Find exact cutoff bucket covering the top `n` items.
     let mut cumulative = 0usize;
     let mut cutoff_bucket = 0usize;
     for (b, &cnt) in counts.iter().enumerate() {
@@ -95,7 +90,7 @@ pub(crate) fn rank_top_k_histogram(
     }
     let cutoff_score = (max_i64 - cutoff_bucket as i64) as i32;
 
-    // Pass 3: In-place Dutch National Flag 3-way partition in O(K):
+    // In-place Dutch National Flag 3-way partition in O(N):
     //   items[0..lt]   : score > cutoff_score
     //   items[lt..gt]  : score == cutoff_score
     //   items[gt..len] : score < cutoff_score  (left untouched afterwards)
@@ -118,12 +113,10 @@ pub(crate) fn rank_top_k_histogram(
 
     debug_assert!(lt < n && gt >= n);
 
-    // Sort strictly higher-scoring prefix `items[0..lt]`.
     if lt > 1 {
         bucket_sort_descending(&mut items[..lt], tiebreaks);
     }
 
-    // Select and sort only the `need` best items from the boundary bucket `items[lt..gt]`.
     let need = n - lt;
     let boundary = &mut items[lt..gt];
     if need < boundary.len() {
@@ -134,34 +127,11 @@ pub(crate) fn rank_top_k_histogram(
     n
 }
 
-impl ResultRanker for TopKRanker {
-    fn rank_all(&self, items: &mut [ScoredItem], tiebreaks: &[TiebreakCriterion], sort: bool) {
-        BucketRanker.rank_all(items, tiebreaks, sort);
-    }
-
-    fn rank_chunks(
-        &self,
-        chunks: Vec<Vec<ScoredItem>>,
-        tiebreaks: &[TiebreakCriterion],
-        sort: bool,
-    ) -> Vec<ScoredItem> {
-        BucketRanker.rank_chunks(chunks, tiebreaks, sort)
-    }
-
-    fn rank_top_k(
-        &self,
-        items: &mut [ScoredItem],
-        k: usize,
-        tiebreaks: &[TiebreakCriterion],
-        sort: bool,
-    ) -> usize {
-        rank_top_k_histogram(items, k, tiebreaks, sort)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ports::ResultRanker;
+    use crate::ranker::BucketRanker;
 
     fn make_synthetic_items(count: usize, score_mod: i32, score_offset: i32) -> Vec<ScoredItem> {
         let mut x: u64 = 0x9E37_79B9_7F4A_7C15;

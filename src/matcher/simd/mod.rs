@@ -26,6 +26,67 @@ pub(super) static PREFIX_MASK_TBL: [u8; 32] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
+/// Steps `[i..len)` in 16-byte chunks plus an overlapping tail at `len - 16`, returning the
+/// first matching byte offset reported by `probe16(offset)`.
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    target_arch = "x86_64"
+))]
+#[inline(always)]
+pub(super) fn scan_16_with_tail(
+    len: usize,
+    mut i: usize,
+    mut probe16: impl FnMut(usize) -> Option<usize>,
+) -> Option<usize> {
+    assert!(len >= 16);
+    while i + 16 <= len {
+        if let Some(rel) = probe16(i) {
+            return Some(i + rel);
+        }
+        i += 16;
+    }
+    if i < len {
+        // Overlapping tail load: bytes in `(len - 16)..i` were already checked and had no match.
+        let tail_start = len - 16;
+        if let Some(rel) = probe16(tail_start) {
+            return Some(tail_start + rel);
+        }
+    }
+    None
+}
+
+/// Checks a predicate across `len >= 16` bytes using 64-byte chunks, 16-byte chunks, and an
+/// overlapping 16-byte tail at `len - 16`.
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    target_arch = "x86_64"
+))]
+#[inline(always)]
+pub(super) fn all_chunks_64_16(
+    len: usize,
+    mut ok64: impl FnMut(usize) -> bool,
+    mut ok16: impl FnMut(usize) -> bool,
+) -> bool {
+    assert!(len >= 16);
+    let mut i = 0usize;
+    while i + 64 <= len {
+        if !ok64(i) {
+            return false;
+        }
+        i += 64;
+    }
+    while i + 16 <= len {
+        if !ok16(i) {
+            return false;
+        }
+        i += 16;
+    }
+    if i < len && !ok16(len - 16) {
+        return false;
+    }
+    true
+}
+
 /// Returns `true` iff every byte in `bytes` is strictly less than `0x80` (7-bit ASCII).
 #[inline]
 pub fn is_all_ascii(bytes: &[u8]) -> bool {

@@ -1,32 +1,5 @@
 use super::*;
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
-    fn range(&mut self, hi: usize) -> usize {
-        (self.next() as usize) % hi
-    }
-}
-
-fn chunkify<T: Clone>(items: &[T], num_chunks: usize) -> Vec<Vec<T>> {
-    if items.is_empty() {
-        return vec![Vec::new(); num_chunks];
-    }
-    let csz = items.len().div_ceil(num_chunks.max(1));
-    let mut chunks: Vec<Vec<T>> = items.chunks(csz).map(|c| c.to_vec()).collect();
-    chunks.insert(0, Vec::new());
-    chunks.push(Vec::new());
-    chunks
-}
+use crate::ranker::{chunkify_with_empties as chunkify, TestRng as Rng};
 
 fn verify_scored16(items: &[Scored16], sort: bool, chunk_counts: &[usize]) {
     let mut expected = items.to_vec();

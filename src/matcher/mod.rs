@@ -1,11 +1,12 @@
 //! SIMD-accelerated `fzf` V2 Smith-Waterman fuzzy matcher, extended query compiler, and prefix pruner.
 
 mod dp_ascii;
+mod dp_ascii_rolling;
 mod dp_core;
 mod dp_unicode;
 mod exact;
 mod neon_batch;
-pub mod neon_dp;
+mod neon_dp;
 pub mod prefix_pruner;
 pub mod query;
 mod scoring;

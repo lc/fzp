@@ -1,3 +1,5 @@
+use crate::domain::transform::FieldTransform;
+
 /// Scoring scheme matching `fzf --scheme`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScoreScheme {
@@ -40,6 +42,11 @@ pub struct SearchConfig {
     pub delimiter: u8,
     pub output_delimiter: u8,
     pub matcher_threads: Option<usize>,
+    pub ansi: bool,
+    pub tac: bool,
+    pub header_lines: usize,
+    pub print_query: bool,
+    pub field_transform: FieldTransform,
 }
 
 impl Default for SearchConfig {
@@ -56,11 +63,42 @@ impl Default for SearchConfig {
             delimiter: b'\n',
             output_delimiter: b'\n',
             matcher_threads: None,
+            ansi: false,
+            tac: false,
+            header_lines: 0,
+            print_query: false,
+            field_transform: FieldTransform::default(),
         }
     }
 }
 
 impl SearchConfig {
+    /// Returns `true` when any per-line text transformation (`--ansi`, `--nth`, `--with-nth`) is active.
+    #[inline]
+    pub fn has_line_transforms(&self) -> bool {
+        self.ansi || !self.field_transform.is_identity()
+    }
+
+    /// Returns the configured matcher thread count, defaulting to available CPU parallelism.
+    #[inline]
+    pub fn resolve_matcher_threads(&self) -> usize {
+        self.matcher_threads
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+            })
+            .max(1)
+    }
+
+    /// True when the zero-copy `-f` fast path can run untouched.
+    #[inline]
+    pub fn is_fast_filter_eligible(&self) -> bool {
+        !self.ansi
+            && !self.tac
+            && self.header_lines == 0
+            && self.field_transform.is_identity()
+    }
     /// Returns effective tiebreaks according to scheme defaults if not explicitly overridden.
     pub fn effective_tiebreaks(&self, explicit_tiebreak: bool) -> Vec<TiebreakCriterion> {
         if explicit_tiebreak || self.explicit_tiebreak {

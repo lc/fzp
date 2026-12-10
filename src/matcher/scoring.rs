@@ -185,8 +185,8 @@ pub(super) fn compute_bonus_ascii_into(
     scheme: ScoreScheme,
     out: &mut [i16],
 ) {
-    debug_assert!(sidx + w <= text.len());
-    debug_assert!(out.len() >= w);
+    let win = &text[sidx..sidx + w];
+    let dst_slice = &mut out[..w];
 
     let cls_tbl = ascii_class_table(scheme);
     let init_c = if sidx == 0 {
@@ -198,8 +198,9 @@ pub(super) fn compute_bonus_ascii_into(
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if w >= 16 {
         let blut_u8 = bonus_lut_u8(scheme);
-        // SAFETY: `cls_tbl` has 128 bytes, `blut_u8` has 64 bytes, and caller bounds guarantee
-        // `sidx + w <= text.len()` and `out.len() >= w` with ASCII bytes `< 128`.
+        // SAFETY: `cls_tbl` has 128 bytes, `blut_u8` has 64 bytes, `win` has length `w`, and
+        // `dst_slice` is a uniquely borrowed `&mut [i16]` of length `w` (2-byte aligned).
+        // Every `col + 16 <= w` stays within `win` and `dst_slice`, and every ASCII byte is `< 128`.
         unsafe {
             let t_cls_lo = uint8x16x4_t(
                 vld1q_u8(cls_tbl.as_ptr()),
@@ -221,8 +222,8 @@ pub(super) fn compute_bonus_ascii_into(
             );
             let v64 = vdupq_n_u8(64);
             let mut prev_cls_vec = vdupq_n_u8(init_c);
-            let src = text.as_ptr().add(sidx);
-            let dst = out.as_mut_ptr();
+            let src = win.as_ptr();
+            let dst = dst_slice.as_mut_ptr();
             let mut col = 0usize;
 
             while col + 16 <= w {
@@ -254,10 +255,9 @@ pub(super) fn compute_bonus_ascii_into(
 
     let b_lut = bonus_lut(scheme);
     let mut prev_cls = init_c;
-    let win = &text[sidx..sidx + w];
     for col in 0..w {
         let curr_cls = cls_tbl[win[col] as usize];
-        out[col] = b_lut[((prev_cls as usize) << 3) | (curr_cls as usize)];
+        dst_slice[col] = b_lut[((prev_cls as usize) << 3) | (curr_cls as usize)];
         prev_cls = curr_cls;
     }
 }

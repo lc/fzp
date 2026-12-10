@@ -1,12 +1,10 @@
-//! Parallel O(K) counting-bucket and radix ranker for full `--filter` result sets.
+//! Parallel O(N) counting-bucket and radix ranker for full `--filter` result sets.
 //!
 //! Implements both `BucketRanker::rank_all` (in-place ranking of `&mut [ScoredItem]`) and
-//! `BucketRanker::rank_chunks` (fused zero-merge chunk-to-bucket parallel scatter), preserving
-//! exact `fzf` ordering:
+//! `BucketRanker::rank_chunks` (fused chunk-to-bucket parallel scatter), preserving exact `fzf`
+//! ordering:
 //! - Score span `(max_score as i64) - (min_score as i64) <= MAX_BUCKET_SPAN (65_536)` is checked
 //!   before allocating any score histogram so wide score ranges fall back to comparison sort.
-//! - Dense score mapping uses `Vec<u32>` (with `u32::MAX` sentinel) so `span == 65_536`
-//!   (`65_537` buckets) never wraps `u16`.
 //! - Multi-key radix and quantized-ratio fast paths require `min_score > 0`, ensuring `score == 0`
 //!   items (pure negation `!bar` and mixed OR `foo | !bar`) preserve input order.
 //! - `span == 0` skips score bucketing: zero-sort when `score == 0`, `match_end == 0`, and
@@ -14,13 +12,16 @@
 
 use crate::domain::{ScoredItem, TiebreakCriterion};
 use crate::ports::ResultRanker;
+use crate::ranker::meta::{
+    build_dense_score_map, combine_partition_metas, group_non_empty_chunks,
+    parallel_copy_from_slice, resolve_threads, sort_buckets_lpt, try_counting_sort_1d,
+    try_counting_sort_2pass_path, CoreMeta,
+};
 use crate::ranker::scatter::{
-    build_dense_score_map, counting_scatter_into_slice, counting_scatter_to_vec,
-    fold_groups_parallel, fold_slices_parallel, group_non_empty_chunks, histogram_groups_usize,
-    histogram_slices_usize, merge_groups_flat, parallel_copy_from_slice, resolve_threads,
-    scatter_groups_by_key, scatter_groups_with_hists, scatter_slices_into_raw,
-    scatter_slices_to_vec, scatter_slices_with_hists_to_vec, sort_buckets_lpt, SendPtr,
-    DIRECT_SORT_THRESHOLD, MAX_2D_BUCKETS, MAX_BUCKET_SPAN, MAX_LENGTH_BUCKETS,
+    fold_groups_parallel, fold_slices_parallel, histogram_groups_usize, histogram_slices_usize,
+    merge_groups_flat, scatter_groups_by_key, scatter_groups_with_hists, scatter_slices_into_slice,
+    scatter_slices_to_vec, scatter_slices_with_hists_to_vec, DIRECT_SORT_THRESHOLD, MAX_2D_BUCKETS,
+    MAX_BUCKET_SPAN, MAX_LENGTH_BUCKETS,
 };
 use crate::ranker::topk::rank_top_k_histogram;
 use crate::ranker::{compare_scored_items, compare_tiebreaks_only, pathname_tiebreak_key};
@@ -67,118 +68,66 @@ fn classify_tiebreaks(tiebreaks: &[TiebreakCriterion]) -> TiebreakKind {
 
 #[derive(Clone, Copy)]
 struct ChunkMeta {
-    min_score: i32,
-    max_score: i32,
-    max_sort_len: u32,
+    core: CoreMeta,
     max_non_dir_pk: u32,
     max_begin: u32,
     all_end_in_bounds: bool,
     all_match_end_zero: bool,
-    is_index_sorted: bool,
-    first_index: u32,
-    last_index: u32,
-    count: usize,
 }
 
 impl ChunkMeta {
     #[inline]
     fn empty() -> Self {
         Self {
-            min_score: i32::MAX,
-            max_score: i32::MIN,
-            max_sort_len: 0,
+            core: CoreMeta::empty(),
             max_non_dir_pk: 0,
             max_begin: 0,
             all_end_in_bounds: true,
             all_match_end_zero: true,
-            is_index_sorted: true,
-            first_index: 0,
-            last_index: 0,
-            count: 0,
         }
     }
 
     #[inline]
     fn fold_slice(&mut self, slice: &[ScoredItem], kind: TiebreakKind) {
-        if slice.is_empty() {
-            return;
-        }
-        let first = slice[0];
-        if self.count == 0 {
-            self.first_index = first.item_index;
-        } else if first.item_index < self.last_index {
-            self.is_index_sorted = false;
-        }
-        let mut prev_idx = first.item_index;
-        let (mut min_s, mut max_s) = (self.min_score, self.max_score);
-        let (mut max_sl, mut max_pk, mut max_bg) =
-            (self.max_sort_len, self.max_non_dir_pk, self.max_begin);
-        let (mut end_ok, mut end_zero, mut idx_sorted) = (
-            self.all_end_in_bounds,
-            self.all_match_end_zero,
-            self.is_index_sorted,
-        );
         let track_pk = kind == TiebreakKind::PathnameLength;
+        let mut max_pk = self.max_non_dir_pk;
+        let mut max_bg = self.max_begin;
+        let mut end_ok = self.all_end_in_bounds;
+        let mut end_zero = self.all_match_end_zero;
 
-        for (i, item) in slice.iter().enumerate() {
-            min_s = min_s.min(item.score);
-            max_s = max_s.max(item.score);
-            max_sl = max_sl.max(item.sort_len);
-            max_bg = max_bg.max(item.match_end);
-            if track_pk {
-                let pk = pathname_tiebreak_key(item);
-                if pk != u32::MAX && pk > max_pk {
-                    max_pk = pk;
+        self.core.fold_slice(
+            slice,
+            |it| it.score,
+            |it| it.sort_len,
+            |it| it.item_index,
+            |item| {
+                max_bg = max_bg.max(item.match_end);
+                if track_pk {
+                    let pk = pathname_tiebreak_key(item);
+                    if pk != u32::MAX && pk > max_pk {
+                        max_pk = pk;
+                    }
                 }
-            }
-            end_ok &= item.match_end <= item.sort_len;
-            end_zero &= item.match_end == 0;
-            if i > 0 {
-                if item.item_index < prev_idx {
-                    idx_sorted = false;
-                }
-                prev_idx = item.item_index;
-            }
-        }
+                end_ok &= item.match_end <= item.sort_len;
+                end_zero &= item.match_end == 0;
+            },
+        );
 
-        self.min_score = min_s;
-        self.max_score = max_s;
-        self.max_sort_len = max_sl;
         self.max_non_dir_pk = max_pk;
         self.max_begin = max_bg;
         self.all_end_in_bounds = end_ok;
         self.all_match_end_zero = end_zero;
-        self.is_index_sorted = idx_sorted;
-        self.last_index = prev_idx;
-        self.count += slice.len();
     }
 
     #[inline]
-    fn combine(metas: &[ChunkMeta]) -> Self {
-        let mut out = Self::empty();
-        for &m in metas {
-            if m.count == 0 {
-                continue;
-            }
-            if out.count == 0 {
-                out = m;
-            } else {
-                if m.first_index < out.last_index {
-                    out.is_index_sorted = false;
-                }
-                out.min_score = out.min_score.min(m.min_score);
-                out.max_score = out.max_score.max(m.max_score);
-                out.max_sort_len = out.max_sort_len.max(m.max_sort_len);
-                out.max_non_dir_pk = out.max_non_dir_pk.max(m.max_non_dir_pk);
-                out.max_begin = out.max_begin.max(m.max_begin);
-                out.all_end_in_bounds &= m.all_end_in_bounds;
-                out.all_match_end_zero &= m.all_match_end_zero;
-                out.is_index_sorted &= m.is_index_sorted;
-                out.last_index = m.last_index;
-                out.count += m.count;
-            }
-        }
-        out
+    fn combine(metas: &[Self]) -> Self {
+        combine_partition_metas(metas, Self::empty(), |m| m.core.count > 0, |out, m| {
+            out.core.merge_from(&m.core);
+            out.max_non_dir_pk = out.max_non_dir_pk.max(m.max_non_dir_pk);
+            out.max_begin = out.max_begin.max(m.max_begin);
+            out.all_end_in_bounds &= m.all_end_in_bounds;
+            out.all_match_end_zero &= m.all_match_end_zero;
+        })
     }
 }
 
@@ -202,25 +151,6 @@ fn quantized_end_bin(item: &ScoredItem) -> usize {
     END_QUANT_BINS
         - (((END_QUANT_BINS as u64) * (item.match_end as u64)) / (item.sort_len as u64 + 1))
             as usize
-}
-
-#[inline]
-fn try_counting_sort_1d(
-    bucket: &mut [ScoredItem],
-    scratch: &mut Vec<ScoredItem>,
-    key_fn: impl Fn(&ScoredItem) -> usize,
-) -> bool {
-    let max_k = bucket.iter().map(&key_fn).max().unwrap_or(0);
-    if max_k >= MAX_LENGTH_BUCKETS {
-        return false;
-    }
-    let mut counts = vec![0usize; max_k + 1];
-    for item in bucket.iter() {
-        counts[key_fn(item)] += 1;
-    }
-    counting_scatter_to_vec(bucket, scratch, &counts, key_fn);
-    bucket.copy_from_slice(&scratch[..bucket.len()]);
-    true
 }
 
 /// Sorts a single equal-score bucket in-place using O(B) counting/ping-pong radix when proven
@@ -268,34 +198,15 @@ fn sort_equal_score_bucket(
             {
                 return;
             }
-            TiebreakKind::PathnameLength => {
-                let mut max_len = 0u32;
-                let mut max_pk = 0u32;
-                for item in bucket.iter() {
-                    max_len = max_len.max(item.sort_len);
-                    let pk = pathname_tiebreak_key(item);
-                    if pk != u32::MAX && pk > max_pk {
-                        max_pk = pk;
-                    }
-                }
-                if (max_len as usize) < MAX_LENGTH_BUCKETS
-                    && (max_pk as usize) < MAX_LENGTH_BUCKETS
-                {
-                    let dir_b = (max_pk as usize) + 1;
-                    let mut cl = vec![0usize; (max_len as usize) + 1];
-                    let mut cp = vec![0usize; dir_b + 1];
-                    for item in bucket.iter() {
-                        cl[item.sort_len as usize] += 1;
-                        cp[pathname_bucket(item, dir_b)] += 1;
-                    }
-                    // Two-pass LSB ping-pong: bucket -> scratch by sort_len, then scratch -> bucket
-                    // by pathname key (preserves input item_index order with no extra copy).
-                    counting_scatter_to_vec(bucket, scratch, &cl, |it| it.sort_len as usize);
-                    counting_scatter_into_slice(&scratch[..len], bucket, &cp, |it| {
-                        pathname_bucket(it, dir_b)
-                    });
-                    return;
-                }
+            TiebreakKind::PathnameLength
+                if try_counting_sort_2pass_path(
+                    bucket,
+                    scratch,
+                    |it| it.sort_len,
+                    pathname_tiebreak_key,
+                ) =>
+            {
+                return;
             }
             _ => {}
         }
@@ -370,23 +281,23 @@ fn select_dispatch_plan(
 
     // Multi-key radix and quantized-ratio paths require `min_score > 0` so `score == 0` items
     // (pure negation `!bar` or mixed OR `foo | !bar`) preserve input order.
-    if meta.min_score > 0 && fits_u32 {
+    if meta.core.min_score > 0 && fits_u32 {
         match kind {
             TiebreakKind::Length
-                if meta.is_index_sorted && (meta.max_sort_len as usize) < MAX_LENGTH_BUCKETS =>
+                if meta.core.is_sorted && (meta.core.max_sort_len as usize) < MAX_LENGTH_BUCKETS =>
             {
-                let stride = (meta.max_sort_len as usize) + 1;
+                let stride = (meta.core.max_sort_len as usize) + 1;
                 if non_empty.saturating_mul(stride) <= MAX_2D_BUCKETS {
                     return DispatchPlan::Length2D { stride, num_bins: bins(stride) };
                 }
             }
             TiebreakKind::PathnameLength
-                if meta.is_index_sorted
+                if meta.core.is_sorted
                     && scores.max_bucket.saturating_mul(4) >= total
-                    && (meta.max_sort_len as usize) < MAX_LENGTH_BUCKETS
+                    && (meta.core.max_sort_len as usize) < MAX_LENGTH_BUCKETS
                     && (meta.max_non_dir_pk as usize) < MAX_LENGTH_BUCKETS =>
             {
-                let len_stride = (meta.max_sort_len as usize) + 1;
+                let len_stride = (meta.core.max_sort_len as usize) + 1;
                 let dir_b = (meta.max_non_dir_pk as usize) + 1;
                 let nb_pk = dir_b + 1;
                 if non_empty.saturating_mul(nb_pk) <= MAX_2D_BUCKETS {
@@ -400,7 +311,7 @@ fn select_dispatch_plan(
             }
             // `fzf --tiebreak=begin` compares `match_end` per `result.go`.
             TiebreakKind::Begin
-                if meta.is_index_sorted && (meta.max_begin as usize) < MAX_LENGTH_BUCKETS =>
+                if meta.core.is_sorted && (meta.max_begin as usize) < MAX_LENGTH_BUCKETS =>
             {
                 let stride = (meta.max_begin as usize) + 1;
                 if non_empty.saturating_mul(stride) <= MAX_2D_BUCKETS {
@@ -426,7 +337,7 @@ fn select_dispatch_plan(
 #[inline]
 fn sort_zero_score_slice(items: &mut [ScoredItem], meta: &ChunkMeta, tiebreaks: &[TiebreakCriterion]) {
     if meta.all_match_end_zero {
-        if !meta.is_index_sorted {
+        if !meta.core.is_sorted {
             items.sort_unstable_by_key(|x| x.item_index);
         }
     } else {
@@ -551,33 +462,30 @@ fn rank_chunks_descending(
         ChunkMeta::combine,
     );
 
-    // Check score span before any histogram allocation to avoid sparse multi-megabyte tables.
-    let span = (meta.max_score as i64) - (meta.min_score as i64);
+    let span = (meta.core.max_score as i64) - (meta.core.min_score as i64);
     if span > MAX_BUCKET_SPAN {
         let mut out = merge_groups_flat(groups, total);
         out.sort_unstable_by(|a, b| compare_scored_items(a, b, tiebreaks));
         return out;
     }
 
-    // All-zero scores (e.g. pure negation `!test`): preserve input order when match_end == 0.
-    if span == 0 && meta.max_score == 0 {
+    if span == 0 && meta.core.max_score == 0 {
         let mut out = merge_groups_flat(groups, total);
         sort_zero_score_slice(&mut out, &meta, tiebreaks);
         return out;
     }
-    if span == 0 && kind == TiebreakKind::IndexOnly && meta.is_index_sorted {
+    if span == 0 && kind == TiebreakKind::IndexOnly && meta.core.is_sorted {
         return merge_groups_flat(groups, total);
     }
 
-    // Skip the score histogram pass when all items share a single score.
     let scores = if span == 0 {
-        ScoreTable::single_score(meta.max_score, total)
+        ScoreTable::single_score(meta.core.max_score, total)
     } else {
-        let max_i64 = meta.max_score as i64;
+        let max_i64 = meta.core.max_score as i64;
         let hists = histogram_groups_usize(&groups, (span as usize) + 1, |it| {
             (max_i64 - it.score as i64) as usize
         });
-        ScoreTable::from_hists(span, meta.max_score, hists)
+        ScoreTable::from_hists(span, meta.core.max_score, hists)
     };
 
     match select_dispatch_plan(kind, &meta, total, &scores) {
@@ -607,20 +515,20 @@ fn rank_chunks_descending(
         DispatchPlan::SingleScoreFallback => {
             let mut ranked = merge_groups_flat(groups, total);
             let mut scratch = Vec::new();
-            sort_equal_score_bucket(&mut ranked, tiebreaks, kind, meta.is_index_sorted, &mut scratch);
+            sort_equal_score_bucket(&mut ranked, tiebreaks, kind, meta.core.is_sorted, &mut scratch);
             ranked
         }
         DispatchPlan::ScoreBuckets => {
             let mut ranked = scatter_groups_with_hists(groups, total, &scores.hists, |it| {
                 (scores.max_i64 - it.score as i64) as usize
             });
-            finish_score_buckets(&mut ranked, &scores.counts, tiebreaks, kind, meta.is_index_sorted, threads);
+            finish_score_buckets(&mut ranked, &scores.counts, tiebreaks, kind, meta.core.is_sorted, threads);
             ranked
         }
     }
 }
 
-/// Parallel in-place O(K) ranker for `&mut [ScoredItem]` (`rank_all`).
+/// Parallel in-place O(N) ranker for `&mut [ScoredItem]` (`rank_all`).
 pub(crate) fn bucket_sort_descending(items: &mut [ScoredItem], tiebreaks: &[TiebreakCriterion]) {
     let n = items.len();
     if n <= 1 {
@@ -644,32 +552,29 @@ pub(crate) fn bucket_sort_descending(items: &mut [ScoredItem], tiebreaks: &[Tieb
         )
     };
 
-    // Check score span before any histogram allocation to avoid sparse multi-megabyte tables.
-    let span = (meta.max_score as i64) - (meta.min_score as i64);
+    let span = (meta.core.max_score as i64) - (meta.core.min_score as i64);
     if span > MAX_BUCKET_SPAN {
         items.sort_unstable_by(|a, b| compare_scored_items(a, b, tiebreaks));
         return;
     }
 
-    // All-zero scores (e.g. pure negation `!test`): preserve input order when match_end == 0.
-    if span == 0 && meta.max_score == 0 {
+    if span == 0 && meta.core.max_score == 0 {
         sort_zero_score_slice(items, &meta, tiebreaks);
         return;
     }
-    if span == 0 && kind == TiebreakKind::IndexOnly && meta.is_index_sorted {
+    if span == 0 && kind == TiebreakKind::IndexOnly && meta.core.is_sorted {
         return;
     }
 
-    // Skip the score histogram pass when all items share a single score.
     let scores = if span == 0 {
-        ScoreTable::single_score(meta.max_score, n)
+        ScoreTable::single_score(meta.core.max_score, n)
     } else {
-        let max_i64 = meta.max_score as i64;
+        let max_i64 = meta.core.max_score as i64;
         let slices: Vec<&[ScoredItem]> = items.chunks(csz).collect();
         let hists = histogram_slices_usize(&slices, (span as usize) + 1, |it| {
             (max_i64 - it.score as i64) as usize
         });
-        ScoreTable::from_hists(span, meta.max_score, hists)
+        ScoreTable::from_hists(span, meta.core.max_score, hists)
     };
 
     match select_dispatch_plan(kind, &meta, n, &scores) {
@@ -685,19 +590,14 @@ pub(crate) fn bucket_sort_descending(items: &mut [ScoredItem], tiebreaks: &[Tieb
                 scatter_slices_to_vec(&slices, n, len_stride, |it| it.sort_len as usize).0
             };
             let slices1: Vec<&[ScoredItem]> = buf1.chunks(csz).collect();
-            let dst_ptr = SendPtr(items.as_mut_ptr());
-            // SAFETY: `items` is a valid writable slice of length `n` in a distinct allocation
-            // from `buf1` (`slices1`).
-            unsafe {
-                if scores.span == 0 {
-                    scatter_slices_into_raw(&slices1, dst_ptr, n, num_bins, |it| {
-                        pathname_bucket(it, dir_b)
-                    });
-                } else {
-                    scatter_slices_into_raw(&slices1, dst_ptr, n, num_bins, |it| {
-                        scores.key_2d(it.score, nb_pk, pathname_bucket(it, dir_b))
-                    });
-                }
+            if scores.span == 0 {
+                scatter_slices_into_slice(&slices1, items, num_bins, |it| {
+                    pathname_bucket(it, dir_b)
+                });
+            } else {
+                scatter_slices_into_slice(&slices1, items, num_bins, |it| {
+                    scores.key_2d(it.score, nb_pk, pathname_bucket(it, dir_b))
+                });
             }
         }
         DispatchPlan::Begin2D { stride, num_bins } => {
@@ -712,7 +612,7 @@ pub(crate) fn bucket_sort_descending(items: &mut [ScoredItem], tiebreaks: &[Tieb
         }
         DispatchPlan::SingleScoreFallback => {
             let mut scratch = Vec::new();
-            sort_equal_score_bucket(items, tiebreaks, kind, meta.is_index_sorted, &mut scratch);
+            sort_equal_score_bucket(items, tiebreaks, kind, meta.core.is_sorted, &mut scratch);
         }
         DispatchPlan::ScoreBuckets => {
             let scratch = {
@@ -723,7 +623,7 @@ pub(crate) fn bucket_sort_descending(items: &mut [ScoredItem], tiebreaks: &[Tieb
             };
             parallel_copy_from_slice(items, &scratch, threads);
             drop(scratch);
-            finish_score_buckets(items, &scores.counts, tiebreaks, kind, meta.is_index_sorted, threads);
+            finish_score_buckets(items, &scores.counts, tiebreaks, kind, meta.core.is_sorted, threads);
         }
     }
 }

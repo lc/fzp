@@ -40,7 +40,6 @@ pub struct OrClause {
 /// Matches iff EVERY `OrClause` in `clauses` matches (AND of ORs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryPlan {
-    pub raw_query: String,
     pub clauses: Vec<OrClause>,
     pub literal: bool,
     /// Scan direction matching `fzf`'s `forward` flag (`false` when `pathname`/`end` precedes `begin`).

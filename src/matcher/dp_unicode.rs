@@ -27,11 +27,11 @@ fn decode_utf8_lossy_into(bytes: &[u8], chars: &mut Vec<char>, byte_offsets: &mu
             Err(err) => {
                 let valid_up_to = err.valid_up_to();
                 if valid_up_to > 0 {
-                    if let Ok(valid) = std::str::from_utf8(&bytes[offset..offset + valid_up_to]) {
-                        for (rel, ch) in valid.char_indices() {
-                            chars.push(ch);
-                            byte_offsets.push(offset + rel);
-                        }
+                    let valid = std::str::from_utf8(&bytes[offset..offset + valid_up_to])
+                        .expect("Utf8Error::valid_up_to guarantees valid UTF-8 prefix");
+                    for (rel, ch) in valid.char_indices() {
+                        chars.push(ch);
+                        byte_offsets.push(offset + rel);
                     }
                     offset += valid_up_to;
                 }
@@ -115,7 +115,7 @@ fn fuzzy_match_v2_unicode(
     scheme: ScoreScheme,
     forward: bool,
     scratch: &mut MatcherScratch,
-    mut out_positions: Option<&mut Vec<usize>>,
+    out_positions: Option<&mut Vec<usize>>,
 ) -> Option<TermMatch> {
     let m = pat.len();
     let n = scratch.norm_chars.len();
@@ -198,16 +198,13 @@ fn fuzzy_match_v2_unicode(
     let w = eidx - sidx + 1;
     if w == m {
         let score = score_contiguous_bonuses(&scratch.bonus_u, sidx, m);
-        if let Some(pos_vec) = out_positions {
-            for k in sidx..sidx + m {
-                pos_vec.push(scratch.text_byte_offsets[k]);
-            }
-        }
-        return Some(TermMatch {
+        return Some(finish_contiguous_unicode(
+            scratch,
+            sidx,
+            eidx + 1,
             score,
-            begin: scratch.text_byte_offsets[sidx].min(u32::MAX as usize) as u32,
-            end: scratch.text_byte_offsets[eidx + 1].min(u32::MAX as usize) as u32,
-        });
+            out_positions,
+        ));
     }
 
     scratch.l_idx.resize(m, 0);
@@ -230,7 +227,7 @@ fn fuzzy_match_v2_unicode(
     let can_matrix_trace =
         out_positions.is_some() && m.saturating_mul(w) <= MAX_TRACE_MATRIX_CELLS;
 
-    if let Some(pos_vec) = out_positions.as_deref_mut() {
+    if let Some(pos_vec) = out_positions {
         if can_matrix_trace {
             return Some(if use_i16 {
                 dp_unicode_matrix_i16(pat, sidx, w, forward, scratch, Some(pos_vec))
@@ -427,16 +424,53 @@ fn exact_match_unicode(
     if best_score == i32::MIN {
         return None;
     }
-    if let Some(pos_vec) = out_positions {
-        for k in best_idx..best_idx + m {
-            pos_vec.push(scratch.text_byte_offsets[k]);
-        }
+    Some(finish_contiguous_unicode(
+        scratch,
+        best_idx,
+        best_idx + m,
+        best_score,
+        out_positions,
+    ))
+}
+
+#[inline(always)]
+fn trim_unicode_start(text_chars: &[char], keep_leading_ws: bool) -> usize {
+    if keep_leading_ws {
+        return 0;
     }
-    Some(TermMatch {
-        score: best_score,
-        begin: scratch.text_byte_offsets[best_idx].min(u32::MAX as usize) as u32,
-        end: scratch.text_byte_offsets[best_idx + m].min(u32::MAX as usize) as u32,
-    })
+    text_chars
+        .iter()
+        .position(|c| !c.is_whitespace())
+        .unwrap_or(text_chars.len())
+}
+
+#[inline(always)]
+fn trim_unicode_end(text_chars: &[char], keep_trailing_ws: bool) -> usize {
+    if keep_trailing_ws {
+        return text_chars.len();
+    }
+    text_chars
+        .iter()
+        .rposition(|c| !c.is_whitespace())
+        .map_or(0, |i| i + 1)
+}
+
+#[inline(always)]
+fn finish_contiguous_unicode(
+    scratch: &MatcherScratch,
+    start: usize,
+    end: usize,
+    score: i32,
+    out_positions: Option<&mut Vec<usize>>,
+) -> TermMatch {
+    if let Some(pos_vec) = out_positions {
+        pos_vec.extend_from_slice(&scratch.text_byte_offsets[start..end]);
+    }
+    TermMatch {
+        score,
+        begin: scratch.text_byte_offsets[start].min(u32::MAX as usize) as u32,
+        end: scratch.text_byte_offsets[end].min(u32::MAX as usize) as u32,
+    }
 }
 
 fn prefix_match_unicode(
@@ -446,29 +480,18 @@ fn prefix_match_unicode(
 ) -> Option<TermMatch> {
     let m = pat.len();
     let norm = &scratch.norm_chars;
-    let start = if pat[0].is_whitespace() {
-        0
-    } else {
-        let mut i = 0;
-        while i < scratch.text_chars.len() && scratch.text_chars[i].is_whitespace() {
-            i += 1;
-        }
-        i
-    };
+    let start = trim_unicode_start(&scratch.text_chars, pat[0].is_whitespace());
     if norm.len() - start < m || norm[start..start + m] != *pat {
         return None;
     }
     let score = score_contiguous_bonuses(&scratch.bonus_u, start, m);
-    if let Some(pos_vec) = out_positions {
-        for k in start..start + m {
-            pos_vec.push(scratch.text_byte_offsets[k]);
-        }
-    }
-    Some(TermMatch {
+    Some(finish_contiguous_unicode(
+        scratch,
+        start,
+        start + m,
         score,
-        begin: scratch.text_byte_offsets[start].min(u32::MAX as usize) as u32,
-        end: scratch.text_byte_offsets[start + m].min(u32::MAX as usize) as u32,
-    })
+        out_positions,
+    ))
 }
 
 fn suffix_match_unicode(
@@ -478,15 +501,7 @@ fn suffix_match_unicode(
 ) -> Option<TermMatch> {
     let m = pat.len();
     let norm = &scratch.norm_chars;
-    let end = if pat[m - 1].is_whitespace() {
-        norm.len()
-    } else {
-        let mut e = scratch.text_chars.len();
-        while e > 0 && scratch.text_chars[e - 1].is_whitespace() {
-            e -= 1;
-        }
-        e
-    };
+    let end = trim_unicode_end(&scratch.text_chars, pat[m - 1].is_whitespace());
     if end < m {
         return None;
     }
@@ -495,16 +510,13 @@ fn suffix_match_unicode(
         return None;
     }
     let score = score_contiguous_bonuses(&scratch.bonus_u, start, m);
-    if let Some(pos_vec) = out_positions {
-        for k in start..end {
-            pos_vec.push(scratch.text_byte_offsets[k]);
-        }
-    }
-    Some(TermMatch {
+    Some(finish_contiguous_unicode(
+        scratch,
+        start,
+        end,
         score,
-        begin: scratch.text_byte_offsets[start].min(u32::MAX as usize) as u32,
-        end: scratch.text_byte_offsets[end].min(u32::MAX as usize) as u32,
-    })
+        out_positions,
+    ))
 }
 
 fn equal_match_unicode(
@@ -514,36 +526,17 @@ fn equal_match_unicode(
 ) -> Option<TermMatch> {
     let m = pat.len();
     let norm = &scratch.norm_chars;
-    let start = if pat[0].is_whitespace() {
-        0
-    } else {
-        let mut i = 0;
-        while i < scratch.text_chars.len() && scratch.text_chars[i].is_whitespace() {
-            i += 1;
-        }
-        i
-    };
-    let end = if pat[m - 1].is_whitespace() {
-        norm.len()
-    } else {
-        let mut e = scratch.text_chars.len();
-        while e > 0 && scratch.text_chars[e - 1].is_whitespace() {
-            e -= 1;
-        }
-        e
-    };
+    let start = trim_unicode_start(&scratch.text_chars, pat[0].is_whitespace());
+    let end = trim_unicode_end(&scratch.text_chars, pat[m - 1].is_whitespace());
     if end < start || end - start != m || norm[start..end] != *pat {
         return None;
     }
     let score = score_contiguous_bonuses(&scratch.bonus_u, start, m);
-    if let Some(pos_vec) = out_positions {
-        for k in start..end {
-            pos_vec.push(scratch.text_byte_offsets[k]);
-        }
-    }
-    Some(TermMatch {
+    Some(finish_contiguous_unicode(
+        scratch,
+        start,
+        end,
         score,
-        begin: scratch.text_byte_offsets[start].min(u32::MAX as usize) as u32,
-        end: scratch.text_byte_offsets[end].min(u32::MAX as usize) as u32,
-    })
+        out_positions,
+    ))
 }

@@ -2,7 +2,9 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
-use crate::ports::ResultSink;
+use crate::domain::{ScoredItem, SearchConfig};
+use crate::ports::{CorpusStore, ResultSink};
+use crate::text::ansi::strip_ansi_into;
 
 /// Minimum match count before parallel wave gathering pays off over direct writes.
 const EMIT_PARALLEL_THRESHOLD: usize = 32_768;
@@ -15,20 +17,30 @@ const EMIT_MAX_WAVE_BYTES: usize = 6 * 1024 * 1024;
 
 /// Software prefetch hint for random-access corpus gather on AArch64.
 #[inline(always)]
-fn prefetch_read(ptr: *const u8) {
+fn prefetch_read(slice: &[u8]) {
+    if slice.is_empty() {
+        return;
+    }
     #[cfg(target_arch = "aarch64")]
-    unsafe {
-        std::arch::asm!(
-            "prfm pldl1keep, [{p}]",
-            p = in(reg) ptr,
-            options(nostack, readonly, preserves_flags)
-        );
+    {
+        let ptr = slice.as_ptr();
+        // SAFETY: `slice` is non-empty so `ptr` is valid for reading at least 1 byte; `prfm
+        // pldl1keep` is a non-faulting read-only cache hint that touches neither stack nor flags.
+        unsafe {
+            std::arch::asm!(
+                "prfm pldl1keep, [{p}]",
+                p = in(reg) ptr,
+                options(nostack, readonly, preserves_flags)
+            );
+        }
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let _ = ptr;
+        let _ = slice;
     }
 }
+
+type WaveJob = (usize, usize, usize, Vec<u8>);
 
 /// Gather ranked items in bounded waves and write them to `sink`, stopping
 /// promptly on `BrokenPipe` without deadlocking worker channels.
@@ -76,7 +88,7 @@ where
     }
 
     if waves.len() == 1 {
-        let workers = threads.min(EMIT_MAX_WORKERS).max(1);
+        let workers = threads.clamp(1, EMIT_MAX_WORKERS);
         let chunk_sz = ranked.len().div_ceil(workers);
         let bufs: Vec<Vec<u8>> = std::thread::scope(|s| {
             let mut hs = Vec::with_capacity(workers);
@@ -100,17 +112,16 @@ where
     }
 
     // Double-buffered multi-wave gather: overlap wave w+1 DRAM gather with wave w writes.
-    let workers = threads.min(EMIT_MAX_WORKERS).max(1);
+    let workers = threads.clamp(1, EMIT_MAX_WORKERS);
     let cancel = AtomicBool::new(false);
     let mut write_res: io::Result<()> = Ok(());
 
     std::thread::scope(|s| {
-        let mut to_workers: Vec<mpsc::SyncSender<(usize, usize, usize, Vec<u8>)>> =
-            Vec::with_capacity(workers);
+        let mut to_workers: Vec<mpsc::SyncSender<WaveJob>> = Vec::with_capacity(workers);
         let mut from_workers: Vec<mpsc::Receiver<(usize, Vec<u8>)>> = Vec::with_capacity(workers);
 
         for _ in 0..workers {
-            let (tx_in, rx_in) = mpsc::sync_channel::<(usize, usize, usize, Vec<u8>)>(2);
+            let (tx_in, rx_in) = mpsc::sync_channel::<WaveJob>(2);
             let (tx_out, rx_out) = mpsc::sync_channel::<(usize, Vec<u8>)>(2);
             to_workers.push(tx_in);
             from_workers.push(rx_out);
@@ -144,7 +155,7 @@ where
         let dispatch_wave = |wave_idx: usize,
                              bank: usize,
                              banks: &mut [Vec<Vec<u8>>; 2],
-                             to_w: &[mpsc::SyncSender<(usize, usize, usize, Vec<u8>)>]| {
+                             to_w: &[mpsc::SyncSender<WaveJob>]| {
             let (ws, we) = waves[wave_idx];
             let len = we - ws;
             let per = len.div_ceil(workers);
@@ -201,6 +212,35 @@ where
     sink.flush()
 }
 
+/// Emits ranked `ScoredItem`s, stripping ANSI escape sequences when `--ansi` is enabled
+/// (matching `fzf`) and using parallel wave gather otherwise.
+pub(super) fn emit_scored_results(
+    corpus: &dyn CorpusStore,
+    ranked: &[ScoredItem],
+    config: &SearchConfig,
+    threads: usize,
+    sink: &mut dyn ResultSink,
+) -> io::Result<()> {
+    if config.ansi {
+        let mut ansi_scratch = Vec::with_capacity(256);
+        for it in ranked {
+            let raw = corpus.get_bytes(it.span());
+            let clean = strip_ansi_into(raw, &mut ansi_scratch);
+            sink.write_item(clean, config.output_delimiter)?;
+        }
+        sink.flush()
+    } else {
+        emit_ranked_slices(
+            ranked,
+            |it| corpus.get_bytes(it.span()),
+            |it| it.item_len as usize,
+            config.output_delimiter,
+            threads,
+            sink,
+        )
+    }
+}
+
 #[inline]
 fn gather_slice_with_prefetch<'a, T, FBytes>(
     chunk: &[T],
@@ -214,10 +254,7 @@ fn gather_slice_with_prefetch<'a, T, FBytes>(
     let n = chunk.len();
     for i in 0..n {
         if i + PREFETCH_DIST < n {
-            let pf_slice = get_bytes(&chunk[i + PREFETCH_DIST]);
-            if !pf_slice.is_empty() {
-                prefetch_read(pf_slice.as_ptr());
-            }
+            prefetch_read(get_bytes(&chunk[i + PREFETCH_DIST]));
         }
         buf.extend_from_slice(get_bytes(&chunk[i]));
         buf.push(out_delim);

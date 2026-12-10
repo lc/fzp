@@ -3,16 +3,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex};
 
 use crate::domain::{ScoredItem, SearchConfig, TiebreakCriterion};
-use crate::ingest::{stream_reader_passthrough, CorpusArena};
-use crate::matcher::simd::rfind_byte;
+use crate::ingest::{read_delimited_slab, stream_reader_passthrough, CorpusArena};
 use crate::ports::{
-    CorpusStore, MatcherScratch, PlanEvaluator, QueryCompiler, ResultRanker, ResultSink,
+    CorpusStore, PlanEvaluator, QueryCompiler, ResultRanker, ResultSink,
 };
 
 use super::emit::emit_ranked_slices;
-use super::filter::{needs_match_span, resolve_matcher_threads, FilterStats};
+use super::filter::FilterStats;
 use super::scan::{
-    make_scored_item, pick_rare_jump_anchor, scan_slab_range, SegmentedCollector, LINE_MICRO_BATCH,
+    make_scored_item, needs_match_span, pick_rare_jump_anchor, scan_slab_range, FastScanScratch,
+    ItemLoc, SegmentedCollector, SlabScanSpec,
 };
 
 /// Target size for delimiter-aligned slabs dispatched from the reader thread.
@@ -48,6 +48,10 @@ pub(super) fn filter_reader_streaming<R: Read>(
 ) -> io::Result<FilterStats> {
     let plan = compiler.compile(query, config);
 
+    if config.print_query {
+        sink.write_item(query.as_bytes(), config.output_delimiter)?;
+    }
+
     if plan.is_empty() {
         let matched = stream_reader_passthrough(
             reader,
@@ -55,6 +59,9 @@ pub(super) fn filter_reader_streaming<R: Read>(
             config.output_delimiter,
             sink,
         )?;
+        if matched == 0 && config.print_query {
+            sink.flush()?;
+        }
         return Ok(FilterStats {
             matched_count: matched,
         });
@@ -65,10 +72,16 @@ pub(super) fn filter_reader_streaming<R: Read>(
     let trim_begin = tiebreaks.contains(&TiebreakCriterion::Begin)
         || tiebreaks.contains(&TiebreakCriterion::End);
     let needs_span = needs_match_span(&tiebreaks);
-    let threads = resolve_matcher_threads(config).clamp(1, 16);
+    let threads = config.resolve_matcher_threads().clamp(1, 16);
     let delim = config.delimiter;
-    let scheme = config.scheme;
-    let rare_anchor = pick_rare_jump_anchor(&plan, delim);
+    let scan_spec = SlabScanSpec {
+        delim,
+        rare_anchor: pick_rare_jump_anchor(&plan, delim),
+        plan: &plan,
+        scheme: config.scheme,
+        needs_span,
+        evaluator,
+    };
 
     // Bounded in-flight queue applies backpressure to fast pipe producers.
     let max_in_flight = (threads * 2).max(4);
@@ -82,15 +95,12 @@ pub(super) fn filter_reader_streaming<R: Read>(
 
     std::thread::scope(|s| {
         for _ in 0..threads {
-            let plan_ref = &plan;
             let rx_ref = &job_rx;
             let recycle_out = recycle_tx.clone();
             let done_out = done_tx.clone();
             let cancel_ref = &cancel;
             s.spawn(move || {
-                let mut scratch = MatcherScratch::with_capacity(256);
-                let mut lines_buf = Vec::with_capacity(LINE_MICRO_BATCH);
-                let mut batch_out = Vec::with_capacity(LINE_MICRO_BATCH);
+                let mut bufs = FastScanScratch::new();
                 loop {
                     let job = {
                         let g = rx_ref.lock().unwrap();
@@ -108,15 +118,8 @@ pub(super) fn filter_reader_streaming<R: Read>(
                         &job.slab,
                         0,
                         job.slab.len(),
-                        delim,
-                        rare_anchor,
-                        plan_ref,
-                        scheme,
-                        needs_span,
-                        evaluator,
-                        &mut scratch,
-                        &mut lines_buf,
-                        &mut batch_out,
+                        &scan_spec,
+                        &mut bufs,
                         &mut collector,
                         |off, line, is_ascii, tm, col| {
                             col.push(make_scored_item(
@@ -125,9 +128,11 @@ pub(super) fn filter_reader_streaming<R: Read>(
                                 tm,
                                 needs_pathname,
                                 trim_begin,
-                                local_rank,
-                                0,
-                                off,
+                                ItemLoc {
+                                    item_index: local_rank,
+                                    slab_id: 0,
+                                    offset: off,
+                                },
                             ));
                             local_rank = local_rank.saturating_add(1);
                         },
@@ -174,7 +179,8 @@ pub(super) fn filter_reader_streaming<R: Read>(
         drop(done_tx);
         drop(recycle_tx);
 
-        let mut read_buf = vec![0u8; PIPE_READ_BUF_BYTES];
+        // Non-zero fill forces physical page faults now rather than inside kernel `copyout`.
+        let mut read_buf = vec![1u8; PIPE_READ_BUF_BYTES];
         let mut carry: Vec<u8> = Vec::new();
         let mut seq_id: usize = 0;
 
@@ -191,63 +197,31 @@ pub(super) fn filter_reader_streaming<R: Read>(
                 v
             };
 
-            let mut target = PIPE_SLAB_BYTES.max(slab.len().saturating_add(1));
-            let mut hit_eof = false;
-
-            loop {
-                while slab.len() < target {
-                    let to_read = (target - slab.len()).min(read_buf.len());
-                    match reader.read(&mut read_buf[..to_read]) {
-                        Ok(0) => {
-                            hit_eof = true;
-                            break;
-                        }
-                        Ok(n) => {
-                            slab.extend_from_slice(&read_buf[..n]);
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) => {
-                            cancel.store(true, Ordering::Relaxed);
-                            read_error = Some(e);
-                            hit_eof = true;
+            match read_delimited_slab(
+                &mut reader,
+                delim,
+                PIPE_SLAB_BYTES,
+                &mut read_buf,
+                &mut slab,
+                &mut carry,
+            ) {
+                Ok(hit_eof) => {
+                    if !slab.is_empty() {
+                        let cur_seq = seq_id;
+                        seq_id += 1;
+                        if job_tx.send(PipeSlabJob { seq_id: cur_seq, slab }).is_err() {
                             break;
                         }
                     }
-                }
-
-                if hit_eof {
-                    break;
-                }
-
-                // Split on the last delimiter so neither a record nor a UTF-8 sequence crosses slabs.
-                if let Some(last_delim) = rfind_byte(&slab, delim) {
-                    let split_at = last_delim + 1;
-                    if split_at < slab.len() {
-                        carry.extend_from_slice(&slab[split_at..]);
-                        slab.truncate(split_at);
+                    if hit_eof {
+                        break;
                     }
-                    break;
-                } else {
-                    // Single record exceeds the current slab target; grow until delimiter or EOF.
-                    target = slab.len().saturating_add(PIPE_SLAB_BYTES);
-                    slab.reserve(PIPE_SLAB_BYTES);
                 }
-            }
-
-            if read_error.is_some() {
-                break;
-            }
-
-            if !slab.is_empty() {
-                let cur_seq = seq_id;
-                seq_id += 1;
-                if job_tx.send(PipeSlabJob { seq_id: cur_seq, slab }).is_err() {
+                Err(e) => {
+                    cancel.store(true, Ordering::Relaxed);
+                    read_error = Some(e);
                     break;
                 }
-            }
-
-            if hit_eof {
-                break;
             }
         }
 
@@ -260,6 +234,9 @@ pub(super) fn filter_reader_streaming<R: Read>(
 
     let mut completed: Vec<PipeSlabDone> = done_rx.into_iter().collect();
     if completed.is_empty() {
+        if config.print_query {
+            sink.flush()?;
+        }
         return Ok(FilterStats { matched_count: 0 });
     }
 
@@ -271,9 +248,7 @@ pub(super) fn filter_reader_streaming<R: Read>(
     let mut global_rank_base: u32 = 0;
 
     for mut done in completed {
-        if done.items.is_empty() {
-            continue;
-        }
+        debug_assert!(!done.items.is_empty());
         let final_slab_id = slabs.len() as u32;
         let base = global_rank_base;
         let count = done.items.len() as u32;
@@ -284,10 +259,6 @@ pub(super) fn filter_reader_streaming<R: Read>(
         global_rank_base = global_rank_base.saturating_add(count);
         slabs.push(done.retained_slab);
         chunks.push(done.items);
-    }
-
-    if chunks.is_empty() {
-        return Ok(FilterStats { matched_count: 0 });
     }
 
     let arena = CorpusArena::from_slabs(slabs);

@@ -3,9 +3,10 @@
 //! Module layout:
 //!
 //! ```text
-//! main -> cli -> pipeline -> {walker, ingest, matcher, ranker, tui}
-//!                         \-> domain (value types & query AST)
+//! main -> cli -> pipeline -> {walker, ingest, matcher, ranker, text, process, tui}
+//!                         \-> domain (value types, query AST & UI specs)
 //!                         \-> ports  (trait interfaces)
+//!                         \-> shell  (zsh/bash/fish integration scripts)
 //! ```
 //!
 //! Execution paths (selected in `cli::run_from_env`):
@@ -14,8 +15,8 @@
 //! 2. `-f` on piped/stream stdin: persistent worker pool over 1 MiB slabs -> rank -> emit.
 //! 3. `-f` live filesystem walk (`--walker-root` / TTY stdin): parallel directory walker
 //!    with prefix pruning -> score -> rank -> emit.
-//! 4. Interactive TUI: streaming walk or stdin -> incremental refinement cache
-//!    -> top-K viewport -> raw `/dev/tty`.
+//! 4. Interactive TUI: streaming walk or streaming pipe -> incremental refinement cache
+//!    -> top-K viewport + async preview -> raw `/dev/tty` (alt-screen or inline `--height`).
 
 pub mod cli;
 pub mod domain;
@@ -23,6 +24,11 @@ pub mod ingest;
 pub mod matcher;
 pub mod pipeline;
 pub mod ports;
+pub mod process;
 pub mod ranker;
+pub mod shell;
+#[cfg(unix)]
+pub(crate) mod sys_poll;
+pub mod text;
 pub mod tui;
 pub mod walker;

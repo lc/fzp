@@ -1,5 +1,5 @@
 //! Shared monomorphized Smith-Waterman DP kernels (`i16` and `i32`) and `fzf v0.70.0`
-//! Phase 4 matrix backtrace, parameterized over character matching and position mapping.
+//! matrix backtrace, parameterized over character matching and position mapping.
 
 use crate::domain::TermMatch;
 
@@ -81,54 +81,32 @@ pub(super) trait DpConsec: Copy {
     fn to_usize(self) -> usize;
 }
 
-impl DpConsec for i16 {
-    const ZERO: Self = 0;
-    const ONE: Self = 1;
+macro_rules! impl_dp_consec {
+    ($($t:ty),+) => {
+        $(
+            impl DpConsec for $t {
+                const ZERO: Self = 0;
+                const ONE: Self = 1;
 
-    #[inline(always)]
-    fn from_usize(v: usize) -> Self {
-        v as i16
-    }
+                #[inline(always)]
+                fn from_usize(v: usize) -> Self {
+                    v as $t
+                }
 
-    #[inline(always)]
-    fn to_usize(self) -> usize {
-        self as usize
-    }
+                #[inline(always)]
+                fn to_usize(self) -> usize {
+                    self as usize
+                }
+            }
+        )+
+    };
 }
 
-impl DpConsec for u32 {
-    const ZERO: Self = 0;
-    const ONE: Self = 1;
-
-    #[inline(always)]
-    fn from_usize(v: usize) -> Self {
-        v as u32
-    }
-
-    #[inline(always)]
-    fn to_usize(self) -> usize {
-        self as usize
-    }
-}
-
-impl DpConsec for usize {
-    const ZERO: Self = 0;
-    const ONE: Self = 1;
-
-    #[inline(always)]
-    fn from_usize(v: usize) -> Self {
-        v
-    }
-
-    #[inline(always)]
-    fn to_usize(self) -> usize {
-        self
-    }
-}
+impl_dp_consec!(i16, u32, usize);
 
 /// Rolling single-row Smith-Waterman DP used by overflow-safe `i32` ASCII DP and Unicode DP.
 ///
-/// Tracks `fzf v0.70.0` Phase 4 `begin` equivalence: `s1 > left_h` strictly enters the diagonal
+/// Tracks `fzf v0.70.0` traceback `begin` equivalence: `s1 > left_h` strictly enters the diagonal
 /// match, `s1 < left_h` walks left, and only the rare tie `s1 == left_h` depends on downstream
 /// `prefer_match`. Returns `None` when that tie fires and matrix fallback fits within
 /// `MAX_TRACE_MATRIX_CELLS`.
@@ -288,7 +266,7 @@ pub(super) fn run_rolling_dp<S: DpScore, C: DpConsec>(
     })
 }
 
-/// Full-matrix Smith-Waterman DP + exact `fzf v0.70.0` Phase 4 backtrace (`algo.go:614-637`).
+/// Full-matrix Smith-Waterman DP + exact `fzf v0.70.0` matrix backtrace (`algo.go:614-637`).
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) fn run_matrix_dp<S: DpScore, C: DpConsec>(
@@ -422,6 +400,64 @@ pub(super) fn run_matrix_dp<S: DpScore, C: DpConsec>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn backtrace_loop<S: DpScore, C: DpConsec, const RECORD: bool>(
+    h_mat: &[S],
+    c_mat: &[C],
+    f_idx: &[usize],
+    m: usize,
+    w: usize,
+    sidx: usize,
+    max_score_pos: usize,
+    mut pos_vec: Option<&mut Vec<usize>>,
+    map_pos: &impl Fn(usize) -> usize,
+) -> usize {
+    let total = m * w;
+    let mut i = m - 1;
+    let mut col = max_score_pos;
+    let mut prefer_match = true;
+    let base_len = pos_vec.as_ref().map_or(0, |v| v.len());
+
+    let begin = loop {
+        let row_off = i * w;
+        let s = h_mat[row_off + col];
+        let fi = f_idx[i] - sidx;
+        let s1 = if i > 0 && col >= fi {
+            h_mat[row_off - w + col - 1]
+        } else {
+            S::ZERO
+        };
+        let s2 = if col > fi {
+            h_mat[row_off + col - 1]
+        } else {
+            S::ZERO
+        };
+        if s > s1 && (s > s2 || (s == s2 && prefer_match)) {
+            let mapped = map_pos(sidx + col);
+            if RECORD {
+                if let Some(v) = pos_vec.as_deref_mut() {
+                    v.push(mapped);
+                }
+            }
+            if i == 0 {
+                break mapped;
+            }
+            i -= 1;
+        }
+        prefer_match = c_mat[row_off + col].to_usize() > 1
+            || (row_off + w + col + 1 < total && c_mat[row_off + w + col + 1].to_usize() > 0);
+        col -= 1;
+    };
+
+    if RECORD {
+        if let Some(v) = pos_vec {
+            v[base_len..].reverse();
+        }
+    }
+    begin
+}
+
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn backtrace_matrix<S: DpScore, C: DpConsec>(
     h_mat: &[S],
@@ -434,64 +470,29 @@ fn backtrace_matrix<S: DpScore, C: DpConsec>(
     out_positions: Option<&mut Vec<usize>>,
     map_pos: &impl Fn(usize) -> usize,
 ) -> usize {
-    let total = m * w;
-    let mut i = m - 1;
-    let mut col = max_score_pos;
-    let mut prefer_match = true;
-
-    if let Some(pos_vec) = out_positions {
-        let base_len = pos_vec.len();
-        loop {
-            let row_off = i * w;
-            let s = h_mat[row_off + col];
-            let fi = f_idx[i] - sidx;
-            let s1 = if i > 0 && col >= fi {
-                h_mat[row_off - w + col - 1]
-            } else {
-                S::ZERO
-            };
-            let s2 = if col > fi {
-                h_mat[row_off + col - 1]
-            } else {
-                S::ZERO
-            };
-            if s > s1 && (s > s2 || (s == s2 && prefer_match)) {
-                pos_vec.push(map_pos(sidx + col));
-                if i == 0 {
-                    break;
-                }
-                i -= 1;
-            }
-            prefer_match = c_mat[row_off + col].to_usize() > 1
-                || (row_off + w + col + 1 < total && c_mat[row_off + w + col + 1].to_usize() > 0);
-            col -= 1;
-        }
-        pos_vec[base_len..].reverse();
-        pos_vec[base_len]
+    if out_positions.is_some() {
+        backtrace_loop::<S, C, true>(
+            h_mat,
+            c_mat,
+            f_idx,
+            m,
+            w,
+            sidx,
+            max_score_pos,
+            out_positions,
+            map_pos,
+        )
     } else {
-        loop {
-            let row_off = i * w;
-            let s = h_mat[row_off + col];
-            let fi = f_idx[i] - sidx;
-            let s1 = if i > 0 && col >= fi {
-                h_mat[row_off - w + col - 1]
-            } else {
-                S::ZERO
-            };
-            let s2 = if col > fi {
-                h_mat[row_off + col - 1]
-            } else {
-                S::ZERO
-            };
-            if s > s1 && (s > s2 || (s == s2 && prefer_match)) {
-                if i == 0 {
-                    break map_pos(sidx + col);
-                }
-                i -= 1;
-            }
-            prefer_match = c_mat[row_off + col].to_usize() > 1
-                || (row_off + w + col + 1 < total && c_mat[row_off + w + col + 1].to_usize() > 0);
-            col -= 1;
-        }
+        backtrace_loop::<S, C, false>(
+            h_mat,
+            c_mat,
+            f_idx,
+            m,
+            w,
+            sidx,
+            max_score_pos,
+            None,
+            map_pos,
+        )
     }
 }
