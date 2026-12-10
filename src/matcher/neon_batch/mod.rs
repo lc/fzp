@@ -31,7 +31,7 @@ pub(super) fn eval_lines_batch_impl(
     if plan.clauses.is_empty() {
         out.reserve(lines.len());
         for idx in 0..lines.len() {
-            out.push((idx, TermMatch { score: 0, begin: 0, end: 0 }));
+            out.push((idx, TermMatch::ZERO));
         }
         return;
     }
@@ -127,6 +127,10 @@ mod batch_neon {
         for (idx, &(off, len, is_ascii)) in lines.iter().enumerate() {
             let start = off as usize;
             let text = &slab[start..start + len as usize];
+            debug_assert!(
+                !is_ascii || simd::is_all_ascii(text),
+                "eval_lines_batch called with is_ascii=true on non-ASCII line"
+            );
             if !is_ascii {
                 if let Some(tm) = evaluator.eval_plan_hint(
                     plan,
@@ -324,6 +328,10 @@ mod batch_neon {
             for (idx, &(off, len, is_ascii)) in lines.iter().enumerate() {
                 let start = off as usize;
                 let text = &slab[start..start + len as usize];
+                debug_assert!(
+                    !is_ascii || simd::is_all_ascii(text),
+                    "eval_multiclause_batch_neon called with is_ascii=true on non-ASCII line"
+                );
                 if !is_ascii {
                     if let Some(tm) = evaluator
                         .eval_plan_hint(plan, text, scheme, false, needs_span, scratch)
@@ -368,6 +376,7 @@ mod batch_neon {
                             score: 0,
                             begin: if needs_span { u32::MAX } else { 0 },
                             end: 0,
+                            min_end: if needs_span { u32::MAX } else { 0 },
                         },
                     ));
                     survivors.push(BatchSurvivor {
@@ -401,11 +410,14 @@ mod batch_neon {
                     }
                 }
 
-                // Finalize `begin` for any line where every winning OR branch was negated.
+                // Finalize `begin` and `min_end` for any line where every winning OR branch was negated.
                 if needs_span {
                     for s in &survivors {
                         if out[s.slot].1.begin == u32::MAX {
                             out[s.slot].1.begin = 0;
+                        }
+                        if out[s.slot].1.min_end == u32::MAX {
+                            out[s.slot].1.min_end = 0;
                         }
                     }
                 }

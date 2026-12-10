@@ -185,6 +185,17 @@ mod tests {
             .unwrap(),
             Some("--ansi".to_string())
         );
+        // Explicit empty primary env var opts out of the fallback instead of inheriting it.
+        assert_eq!(
+            resolve_env_fallback(
+                "FZP_DEFAULT_OPTS",
+                Ok(String::new()),
+                "FZF_DEFAULT_OPTS",
+                Ok("--tac".to_string()),
+            )
+            .unwrap(),
+            Some(String::new())
+        );
         assert_eq!(
             resolve_env_fallback(
                 "FZP_DEFAULT_OPTS",

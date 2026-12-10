@@ -203,7 +203,7 @@ fn append_batch_spans(
             len,
             index: *next_index,
         });
-        *next_index = next_index.wrapping_add(1);
+        *next_index = next_index.saturating_add(1);
     }
 }
 
@@ -213,8 +213,9 @@ fn append_batch_spans(
 /// Preconditions: `slab` holds any carry bytes from the previous call (which contain no
 /// `delimiter`), and `carry` is empty on entry.
 ///
-/// Returns `Ok(true)` if EOF was reached, or `Ok(false)` if more input may remain. Retries
-/// `EINTR` transparently and grows `slab` past `slab_target` when a single record exceeds it.
+/// Returns `Ok(true)` if EOF was reached, `Ok(false)` if more input may remain, or
+/// `Err(InvalidData)` if a single record exceeds `u32::MAX` bytes. Retries `EINTR` transparently
+/// and grows `slab` past `slab_target` when a single record exceeds it.
 pub fn read_delimited_slab<R: Read>(
     reader: &mut R,
     delimiter: u8,
@@ -223,8 +224,35 @@ pub fn read_delimited_slab<R: Read>(
     slab: &mut Vec<u8>,
     carry: &mut Vec<u8>,
 ) -> io::Result<bool> {
-    let base_target = slab_target.max(1);
-    let mut target = base_target.max(slab.len().saturating_add(1));
+    read_delimited_slab_bounded(
+        reader,
+        delimiter,
+        slab_target,
+        u32::MAX as usize,
+        read_buf,
+        slab,
+        carry,
+    )
+}
+
+pub(crate) fn read_delimited_slab_bounded<R: Read>(
+    reader: &mut R,
+    delimiter: u8,
+    slab_target: usize,
+    max_slab_bytes: usize,
+    read_buf: &mut [u8],
+    slab: &mut Vec<u8>,
+    carry: &mut Vec<u8>,
+) -> io::Result<bool> {
+    let max_slab = max_slab_bytes.max(1);
+    if slab.len() > max_slab {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "single delimited record exceeds maximum slab size",
+        ));
+    }
+    let base_target = slab_target.clamp(1, max_slab);
+    let mut target = base_target.max(slab.len().saturating_add(1)).min(max_slab);
     if slab.capacity() < target {
         slab.reserve(target - slab.len());
     }
@@ -250,9 +278,29 @@ pub fn read_delimited_slab<R: Read>(
             return Ok(false);
         }
 
-        // Single record exceeds current slab target: grow until delimiter or EOF.
-        target = slab.len().saturating_add(base_target);
-        slab.reserve(base_target);
+        if slab.len() >= max_slab {
+            // Probe one byte to distinguish an exact-limit record from an oversized one.
+            let mut probe = [0u8; 1];
+            loop {
+                match reader.read(&mut probe) {
+                    Ok(0) => return Ok(true),
+                    Ok(_) if probe[0] == delimiter => return Ok(false),
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "single delimited record exceeds maximum slab size",
+                        ));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        // Single record exceeds current slab target: grow up to `max_slab` until delimiter or EOF.
+        let next_target = slab.len().saturating_add(base_target).min(max_slab);
+        slab.reserve(next_target - slab.len());
+        target = next_target;
     }
 }
 
@@ -429,8 +477,9 @@ impl<W: Write> ResultSink for BufferedStdoutSink<W> {
     fn flush(&mut self) -> io::Result<()> {
         if let Some(ref mut w) = self.writer {
             if !self.buf.is_empty() {
-                w.write_all(&self.buf)?;
+                let res = w.write_all(&self.buf);
                 self.buf.clear();
+                res?;
             }
             w.flush()?;
         }

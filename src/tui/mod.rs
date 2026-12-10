@@ -1,3 +1,4 @@
+mod inline_geom;
 mod key_decode;
 pub mod mock_tty;
 pub mod raw_tty;

@@ -3,6 +3,7 @@
 use crate::domain::{
     BorderStyle, InteractiveConfig, PreviewPosition, PreviewWindowSpec, TermSize,
 };
+use crate::text::ansi::str_display_width;
 
 use super::move_to;
 
@@ -83,7 +84,13 @@ pub(super) fn compute_layout(
     };
 
     if outer.w == 0 || outer.h == 0 {
-        return FrameLayout::list_only(outer, outer, false);
+        let empty = Rect {
+            x: 1,
+            y: origin_y,
+            w: 0,
+            h: 0,
+        };
+        return FrameLayout::list_only(empty, empty, false);
     }
 
     let (inner, draw_outer_border) = inset_border(outer, border);
@@ -206,6 +213,37 @@ pub(super) fn compute_layout(
     }
 }
 
+/// Computes the number of visible candidate list rows at a specific 1-based `origin_row`,
+/// using the same geometry clamp and zero-dimension guards as `render_frame`.
+pub fn compute_list_rows_at(
+    size: TermSize,
+    origin_row: u16,
+    effective_rows: u16,
+    ui_cfg: &InteractiveConfig,
+    num_header_lines: usize,
+    preview_hidden: bool,
+) -> usize {
+    let preview_spec = ui_cfg.preview.as_ref().map(|p| &p.window);
+    let layout = compute_layout(
+        size,
+        origin_row,
+        effective_rows,
+        ui_cfg.border,
+        preview_spec,
+        preview_hidden,
+    );
+    if layout.outer.w == 0 || layout.outer.h == 0 || layout.list.w == 0 || layout.list.h == 0 {
+        return 0;
+    }
+    let avail = layout.list.h.saturating_sub(2);
+    let header_rows = ui_cfg
+        .header
+        .len()
+        .saturating_add(num_header_lines)
+        .min(avail);
+    avail - header_rows
+}
+
 /// Computes the number of visible candidate list rows given terminal geometry, borders,
 /// headers (`--header` + `--header-lines`), and preview pane split.
 pub fn compute_list_rows(
@@ -215,15 +253,42 @@ pub fn compute_list_rows(
     num_header_lines: usize,
     preview_hidden: bool,
 ) -> usize {
+    compute_list_rows_at(
+        size,
+        1,
+        effective_rows,
+        ui_cfg,
+        num_header_lines,
+        preview_hidden,
+    )
+}
+
+/// Computes the number of visible content rows inside the preview pane at a specific 1-based
+/// `origin_row` (`0` when hidden, zero-width, or too small to split).
+pub fn compute_preview_rows_at(
+    size: TermSize,
+    origin_row: u16,
+    effective_rows: u16,
+    ui_cfg: &InteractiveConfig,
+    preview_hidden: bool,
+) -> usize {
     let preview_spec = ui_cfg.preview.as_ref().map(|p| &p.window);
-    let layout = compute_layout(size, 1, effective_rows, ui_cfg.border, preview_spec, preview_hidden);
-    let avail = layout.list.h.saturating_sub(2);
-    let header_rows = ui_cfg
-        .header
-        .len()
-        .saturating_add(num_header_lines)
-        .min(avail);
-    avail - header_rows
+    let layout = compute_layout(
+        size,
+        origin_row,
+        effective_rows,
+        ui_cfg.border,
+        preview_spec,
+        preview_hidden,
+    );
+    if layout.outer.w == 0 || layout.outer.h == 0 {
+        return 0;
+    }
+    layout
+        .preview_content
+        .filter(|r| r.w > 0 && r.h > 0)
+        .map(|r| r.h)
+        .unwrap_or(0)
 }
 
 /// Computes the number of visible content rows inside the preview pane (`0` when hidden
@@ -234,9 +299,7 @@ pub fn compute_preview_rows(
     ui_cfg: &InteractiveConfig,
     preview_hidden: bool,
 ) -> usize {
-    let preview_spec = ui_cfg.preview.as_ref().map(|p| &p.window);
-    let layout = compute_layout(size, 1, effective_rows, ui_cfg.border, preview_spec, preview_hidden);
-    layout.preview_content.map(|r| r.h).unwrap_or(0)
+    compute_preview_rows_at(size, 1, effective_rows, ui_cfg, preview_hidden)
 }
 
 fn draw_horizontal_edge(
@@ -271,9 +334,9 @@ fn draw_horizontal_edge(
         buf.extend_from_slice(left_glyph.as_bytes());
     }
     let mid_w = rect.w.saturating_sub(left_used + right_used);
-    let label = label.filter(|l| !l.is_empty() && l.chars().count() <= mid_w);
+    let label = label.filter(|l| !l.is_empty() && str_display_width(l) <= mid_w);
     if let Some(lbl) = label {
-        let lbl_cols = lbl.chars().count();
+        let lbl_cols = str_display_width(lbl);
         let right_pad = usize::from(mid_w > lbl_cols);
         let left_bars = mid_w - lbl_cols - right_pad;
         for _ in 0..left_bars {

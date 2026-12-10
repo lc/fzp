@@ -222,7 +222,7 @@ pub(crate) fn stream_unix_fd_to_sender(
                 }
                 continue;
             }
-            Ok(PollOutcome::Closed) | Err(_) => return acc.flush(tx, cancel),
+            Ok(PollOutcome::Closed) | Err(_) => return acc.finish(tx, cancel),
         }
 
         let n = match read_fd(fd, &mut read_buf) {
@@ -234,7 +234,7 @@ pub(crate) fn stream_unix_fd_to_sender(
             {
                 continue;
             }
-            Err(_) => return acc.flush(tx, cancel),
+            Err(_) => return acc.finish(tx, cancel),
         };
 
         if !acc.ingest_chunk(&read_buf[..n], tx, cancel) {
@@ -273,7 +273,7 @@ pub(crate) fn stream_reader_to_sender<R: io::Read>(
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return acc.flush(tx, cancel),
+            Err(_) => return acc.finish(tx, cancel),
         }
     }
 }

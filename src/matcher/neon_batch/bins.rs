@@ -55,6 +55,9 @@ pub(super) fn apply_match<const ACCUMULATE: bool>(
             if tm.end > dst.end {
                 dst.end = tm.end;
             }
+            if tm.min_end < dst.min_end {
+                dst.min_end = tm.min_end;
+            }
         }
     } else {
         *dst = tm;
@@ -304,17 +307,10 @@ impl<'a> LaneDriver<'a> for Bin16Driver<'a> {
         let span = eidx - sidx;
         if span == m - 1 {
             let score = score_contiguous_ascii(text, sidx, m, ctx.scheme);
-            out.push((
-                idx,
-                TermMatch {
-                    score,
-                    begin: sidx as u32,
-                    end: (eidx + 1) as u32,
-                },
-            ));
+            out.push((idx, TermMatch::single(score, sidx as u32, (eidx + 1) as u32)));
         } else if span < 255 {
             let slot = out.len();
-            out.push((idx, TermMatch { score: 0, begin: 0, end: 0 }));
+            out.push((idx, TermMatch::ZERO));
             self.enqueue::<false>(ctx, slot, text, sidx, f_abs, span, scratch, out);
         } else if let Some(tm) = match_term_ascii_inner(
             ctx.term,
@@ -347,11 +343,7 @@ impl<'a> LaneDriver<'a> for Bin16Driver<'a> {
             let score = score_contiguous_ascii(text, sidx, m, ctx.scheme);
             apply_match::<true>(
                 &mut out[slot].1,
-                TermMatch {
-                    score,
-                    begin: sidx as u32,
-                    end: (eidx + 1) as u32,
-                },
+                TermMatch::single(score, sidx as u32, (eidx + 1) as u32),
                 ctx.needs_span,
             );
         } else if span < 255 {
@@ -503,21 +495,14 @@ impl<'a> LaneDriver<'a> for Bin8Driver<'a, '_> {
         match prep {
             Ok((sidx, w)) => {
                 let slot = out.len();
-                out.push((idx, TermMatch { score: 0, begin: 0, end: 0 }));
+                out.push((idx, TermMatch::ZERO));
                 self.enqueue::<false>(ctx, slot, text, sidx, w, scratch, out);
             }
             Err((sidx, eidx)) => {
                 let w = eidx - sidx + 1;
                 if w == m {
                     let score = score_contiguous_ascii(text, sidx, m, ctx.scheme);
-                    out.push((
-                        idx,
-                        TermMatch {
-                            score,
-                            begin: sidx as u32,
-                            end: (eidx + 1) as u32,
-                        },
-                    ));
+                    out.push((idx, TermMatch::single(score, sidx as u32, (eidx + 1) as u32)));
                 } else if let Some(tm) = match_term_ascii_inner(
                     ctx.term,
                     text,
@@ -563,11 +548,7 @@ impl<'a> LaneDriver<'a> for Bin8Driver<'a, '_> {
                     let score = score_contiguous_ascii(text, sidx, m, ctx.scheme);
                     apply_match::<true>(
                         &mut out[slot].1,
-                        TermMatch {
-                            score,
-                            begin: sidx as u32,
-                            end: (eidx + 1) as u32,
-                        },
+                        TermMatch::single(score, sidx as u32, (eidx + 1) as u32),
                         ctx.needs_span,
                     );
                 } else if let Some(tm) = match_term_ascii_inner(

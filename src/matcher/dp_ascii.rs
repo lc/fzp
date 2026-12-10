@@ -103,11 +103,11 @@ fn fuzzy_match_1_ascii(
         pos_vec.push(best_idx);
     }
     let score = (SCORE_MATCH as i32) + (best_bonus as i32) * (BONUS_FIRST_CHAR_MULTIPLIER as i32);
-    Some(TermMatch {
+    Some(TermMatch::single(
         score,
-        begin: best_idx.min(u32::MAX as usize) as u32,
-        end: (best_idx + 1).min(u32::MAX as usize) as u32,
-    })
+        best_idx.min(u32::MAX as usize) as u32,
+        (best_idx + 1).min(u32::MAX as usize) as u32,
+    ))
 }
 
 /// Forward subsequence pass populating `f_idx[0..m]` and returning `(sidx, eidx)`.
@@ -214,11 +214,7 @@ pub(super) fn fuzzy_match_v2_ascii(
     let n = text.len();
 
     if m == 0 {
-        return Some(TermMatch {
-            score: 0,
-            begin: 0,
-            end: 0,
-        });
+        return Some(TermMatch::ZERO);
     }
     if m > n {
         return None;
@@ -253,11 +249,11 @@ pub(super) fn fuzzy_match_v2_ascii(
         if let Some(pos_vec) = out_positions {
             pos_vec.extend(sidx..sidx + m);
         }
-        return Some(TermMatch {
+        return Some(TermMatch::single(
             score,
-            begin: sidx.min(u32::MAX as usize) as u32,
-            end: (eidx + 1).min(u32::MAX as usize) as u32,
-        });
+            sidx.min(u32::MAX as usize) as u32,
+            (eidx + 1).min(u32::MAX as usize) as u32,
+        ));
     }
 
     fill_backward_and_bonus_ascii(text, pat, cs, sidx, eidx, scheme, scratch);
@@ -347,7 +343,6 @@ fn dp_ascii_rolling_i32(
         &mut c_row,
         &mut b_row,
         |i, j| matches_ascii(text[j], pat[i], cs),
-        |pos| pos,
     ) {
         tm
     } else {

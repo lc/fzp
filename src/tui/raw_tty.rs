@@ -3,17 +3,20 @@
 //! Lifecycle:
 //! - `open` opens `/dev/tty` directly (`O_RDWR | O_CLOEXEC`) so interactive I/O works even
 //!   when stdin/stdout are pipes.
-//! - `enter_raw_mode` saves the original `termios`, disables canonical mode, echo, signals,
-//!   and XON/XOFF, installs a lock-free `SIGWINCH` handler, and initializes the display:
+//! - `enter_raw_mode` is transactional: it saves the original `termios`, disables canonical
+//!   mode, echo, signals, and XON/XOFF (`TCSADRAIN` with `EINTR` retries), installs a lock-free
+//!   `SIGWINCH` handler, and initializes display geometry before marking `in_raw = true`. On
+//!   failure, `SIGWINCH` and `termios` are rolled back so `Drop` never clears from stale state.
 //!   - `ScreenMode::Alternate`: enters the alternate buffer (`\x1b[?1049h`), hides the
 //!     cursor, and clears the full screen.
 //!   - `ScreenMode::Inline`: queries the cursor row via DSR (`\x1b[6n`, falling back to the
 //!     bottom of the screen on timeout), preserves any interleaved user keystrokes in
-//!     `pending_bytes`, scrolls if fewer than `alloc_rows` remain below the cursor, and clears
-//!     from `origin_row` downward.
+//!     `pending_bytes`, allocates `min_rows` (or preserved adaptive height) for adaptive specs,
+//!     scrolls if needed, and clears from `origin_row` downward.
 //! - `leave_raw_mode` restores cursor visibility, exits the alternate buffer or clears only the
-//!   inline region without disturbing scrollback above `origin_row`, and restores `termios` and
-//!   the prior `SIGWINCH` handler. `Drop` invokes `leave_raw_mode` and closes `/dev/tty`.
+//!   inline region without disturbing scrollback above `origin_row`, restores `SIGWINCH`, and
+//!   restores `termios` with `TCSADRAIN` (retrying `EINTR` before clearing `orig_termios`) so
+//!   unread user typeahead is preserved. `Drop` invokes `leave_raw_mode` and closes `/dev/tty`.
 
 #[cfg(any(
     target_os = "macos",
@@ -29,13 +32,14 @@
 ))]
 mod imp {
     use std::io;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::raw::{c_char, c_int, c_ulong, c_ushort, c_void};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use crate::ports::{KeyCode, ScreenMode, TermEvent, TermSize, TerminalBackend};
     use crate::sys_poll::{poll_tty_readable, read_fd, PollOutcome};
+    use crate::tui::inline_geom::{AdaptiveTransition, EnterPlan, InlineGeometry};
     use crate::tui::key_decode::{decode_pending_bytes, extract_dsr_response, needs_followup};
 
     static RESIZE_PENDING: AtomicBool = AtomicBool::new(false);
@@ -50,7 +54,7 @@ mod imp {
         pub const NCCS: usize = 20;
         pub const O_RDWR: c_int = 0x0002;
         pub const O_CLOEXEC: c_int = 0x1000000;
-        pub const TCSAFLUSH: c_int = 2;
+        pub const TCSADRAIN: c_int = 1;
         pub const ICANON: c_ulong = 0x100;
         pub const ECHO: c_ulong = 0x8;
         pub const ISIG: c_ulong = 0x80;
@@ -85,7 +89,7 @@ mod imp {
         pub const NCCS: usize = 32;
         pub const O_RDWR: c_int = 0x0002;
         pub const O_CLOEXEC: c_int = 0o2000000;
-        pub const TCSAFLUSH: c_int = 2;
+        pub const TCSADRAIN: c_int = 1;
         pub const ICANON: u32 = 0o0000002;
         pub const ECHO: u32 = 0o0000010;
         pub const ISIG: u32 = 0o0000001;
@@ -119,6 +123,7 @@ mod imp {
     }
 
     const SIG_ERR: usize = usize::MAX;
+    const MAX_TCSETATTR_EINTR_RETRIES: usize = 16;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -144,15 +149,59 @@ mod imp {
         unsafe { isatty(0) != 0 }
     }
 
+    fn set_termios_retry_eintr(
+        fd: RawFd,
+        action: c_int,
+        termios: &os::Termios,
+    ) -> io::Result<()> {
+        for _ in 0..MAX_TCSETATTR_EINTR_RETRIES {
+            // SAFETY: `fd` is an open `/dev/tty` descriptor owned by `RawTtyBackend` for the
+            // duration of this call, and `termios` is a fully initialized platform `os::Termios`.
+            if unsafe { tcsetattr(fd, action, termios) } == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "tcsetattr interrupted after maximum retries",
+        ))
+    }
+
+    fn read_followup_bytes(raw_fd: RawFd, buf: &mut Vec<u8>, timeout_ms: u64) {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        while needs_followup(buf) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let rem_ms = (deadline - now).as_millis().min(timeout_ms as u128) as i32;
+            match poll_tty_readable(raw_fd, rem_ms.max(1)) {
+                Ok(PollOutcome::Ready) => {}
+                Ok(PollOutcome::Interrupted) => continue,
+                Ok(PollOutcome::Timeout | PollOutcome::Closed) | Err(_) => break,
+            }
+            let mut chunk = [0u8; 32];
+            match read_fd(raw_fd, &mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
     /// Raw `/dev/tty` implementation of `TerminalBackend` for macOS and Linux.
     pub struct RawTtyBackend {
         fd: OwnedFd,
         orig_termios: Option<os::Termios>,
         prev_sigwinch: Option<usize>,
         in_raw: bool,
-        screen_mode: ScreenMode,
-        origin_row: u16,
-        allocated_rows: u16,
+        geom: InlineGeometry,
         pending_bytes: Vec<u8>,
         consecutive_zero_reads: u8,
     }
@@ -172,9 +221,7 @@ mod imp {
                 orig_termios: None,
                 prev_sigwinch: None,
                 in_raw: false,
-                screen_mode: ScreenMode::Alternate,
-                origin_row: 1,
-                allocated_rows: 0,
+                geom: InlineGeometry::new(),
                 pending_bytes: Vec::with_capacity(64),
                 consecutive_zero_reads: 0,
             })
@@ -245,153 +292,115 @@ mod imp {
             result
         }
 
-        fn read_followup(&mut self, timeout_ms: u64) {
-            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-            let raw_fd = self.fd.as_raw_fd();
-            while needs_followup(&self.pending_bytes) {
-                let now = Instant::now();
-                if now >= deadline {
-                    break;
+        fn init_display_for_raw_mode(&mut self) -> io::Result<EnterPlan> {
+            let term_rows = self.size().rows.max(1);
+            match self.geom.screen_mode {
+                ScreenMode::Alternate => {
+                    let plan = self.geom.plan_enter(term_rows, None);
+                    self.write_all_tty(b"\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")?;
+                    Ok(plan)
                 }
-                let rem_ms = (deadline - now).as_millis().min(timeout_ms as u128) as i32;
-                match poll_tty_readable(raw_fd, rem_ms.max(1)) {
-                    Ok(PollOutcome::Ready) => {}
-                    Ok(PollOutcome::Interrupted) => continue,
-                    Ok(PollOutcome::Timeout | PollOutcome::Closed) | Err(_) => break,
-                }
-                let mut chunk = [0u8; 32];
-                match read_fd(raw_fd, &mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => self.pending_bytes.extend_from_slice(&chunk[..n]),
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+                ScreenMode::Inline { .. } => {
+                    let cur_row = self.query_cursor_position().map(|(r, _)| r);
+                    let plan = self.geom.plan_enter(term_rows, cur_row);
+                    if plan.scroll_lines > 0 {
+                        let mut seq = Vec::with_capacity(40 + (plan.scroll_lines as usize) * 2);
+                        // Move to bottom row so each CRLF scrolls upward by one line.
+                        let _ = io::Write::write_fmt(
+                            &mut seq,
+                            format_args!("\x1b[{};1H", term_rows),
+                        );
+                        for _ in 0..plan.scroll_lines {
+                            seq.extend_from_slice(b"\r\n");
+                        }
+                        let _ = io::Write::write_fmt(
+                            &mut seq,
+                            format_args!("\x1b[{};1H\x1b[J\x1b[?25l", plan.origin_row),
+                        );
+                        self.write_all_tty(&seq)?;
+                    } else {
+                        let seq = format!("\x1b[{};1H\x1b[J\x1b[?25l", plan.origin_row);
+                        self.write_all_tty(seq.as_bytes())?;
+                    }
+                    Ok(plan)
                 }
             }
         }
 
-        fn clamp_inline_geometry(&mut self, term_rows: u16) {
-            let cap = term_rows.max(1);
-            match self.screen_mode {
-                ScreenMode::Alternate => {
-                    self.origin_row = 1;
-                    self.allocated_rows = cap;
-                }
-                ScreenMode::Inline {
-                    max_rows,
-                    min_rows,
-                    adaptive,
-                } => {
-                    let upper = max_rows.min(cap).max(1);
-                    let lower = min_rows.min(upper).max(1);
-                    self.allocated_rows = if adaptive && self.allocated_rows > 0 {
-                        self.allocated_rows.clamp(lower, upper)
-                    } else {
-                        upper
-                    };
-                    let max_origin = cap.saturating_sub(self.allocated_rows) + 1;
-                    if self.origin_row == 0 || self.origin_row > max_origin {
-                        self.origin_row = max_origin;
-                    }
-                }
+        fn take_pending_resize(&mut self) -> Option<TermEvent> {
+            if RESIZE_PENDING.swap(false, Ordering::Relaxed) {
+                let sz = self.size();
+                self.geom.handle_resize(sz.rows);
+                Some(TermEvent::Resize(sz))
+            } else {
+                None
             }
         }
 
         fn decode_next_key(&mut self) -> Option<KeyCode> {
-            if self.pending_bytes.is_empty() {
-                return None;
-            }
-            if needs_followup(&self.pending_bytes) {
-                self.read_followup(10);
-            }
-            decode_pending_bytes(&mut self.pending_bytes)
+            let raw_fd = self.fd.as_raw_fd();
+            decode_pending_bytes(&mut self.pending_bytes, |buf| {
+                // Keep bare `Esc` snappy (10 ms), while allowing up to 60 ms for
+                // mid-sequence multi-byte escapes (e.g. long CSI sequences split over SSH).
+                let timeout_ms = if buf.len() >= 3 && buf[0] == 0x1b {
+                    60
+                } else {
+                    10
+                };
+                read_followup_bytes(raw_fd, buf, timeout_ms);
+            })
         }
     }
 
     impl TerminalBackend for RawTtyBackend {
         fn set_screen_mode(&mut self, mode: ScreenMode) {
-            self.screen_mode = mode;
-            if matches!(mode, ScreenMode::Alternate) {
-                self.origin_row = 1;
-                self.allocated_rows = 0;
-            }
+            self.geom.set_screen_mode(mode);
         }
 
         fn inline_origin_row(&self) -> u16 {
-            match self.screen_mode {
-                ScreenMode::Alternate => 1,
-                ScreenMode::Inline { .. } => self.origin_row.max(1),
-            }
+            self.geom.inline_origin_row()
         }
 
         fn effective_rows(&self) -> u16 {
-            let term_rows = self.size().rows.max(1);
-            match self.screen_mode {
-                ScreenMode::Alternate => term_rows,
-                ScreenMode::Inline { max_rows, .. } => {
-                    if self.allocated_rows > 0 {
-                        self.allocated_rows.min(term_rows).max(1)
-                    } else {
-                        max_rows.min(term_rows).max(1)
-                    }
-                }
-            }
+            self.geom.effective_rows(self.size().rows)
         }
 
         fn set_adaptive_rows(&mut self, rows: u16) -> io::Result<()> {
-            let ScreenMode::Inline {
-                max_rows,
-                min_rows,
-                adaptive: true,
-            } = self.screen_mode
-            else {
+            let term_rows = self.size().rows.max(1);
+            let Some(plan) = self.geom.plan_adaptive_rows(rows, term_rows) else {
                 return Ok(());
             };
 
-            let term_rows = self.size().rows.max(1);
-            let upper = max_rows.min(term_rows).max(1);
-            let lower = min_rows.min(upper).max(1);
-            let target = rows.clamp(lower, upper);
-            let prev = self.allocated_rows;
-
-            if target == prev {
-                return Ok(());
-            }
-
             if self.in_raw {
-                if target < prev {
-                    let mut clear_buf = Vec::with_capacity(((prev - target) as usize) * 16);
-                    let start = self.origin_row.saturating_add(target);
-                    let end = self.origin_row.saturating_add(prev);
-                    for r in start..end {
-                        if r <= term_rows {
+                match plan.transition {
+                    AdaptiveTransition::None => {}
+                    AdaptiveTransition::ShrinkClear { start_row, end_row } => {
+                        let count = (end_row - start_row + 1) as usize;
+                        let mut clear_buf = Vec::with_capacity(count * 16);
+                        for r in start_row..=end_row {
                             let _ = io::Write::write_fmt(
                                 &mut clear_buf,
                                 format_args!("\x1b[{};1H\x1b[0m\x1b[K", r),
                             );
                         }
-                    }
-                    if !clear_buf.is_empty() {
                         self.write_all_tty(&clear_buf)?;
                     }
-                } else {
-                    let avail = term_rows.saturating_sub(self.origin_row) + 1;
-                    if avail < target {
-                        let need_scroll = target - avail;
-                        let mut scroll_buf = Vec::with_capacity(24 + (need_scroll as usize) * 2);
+                    AdaptiveTransition::GrowScroll { scroll_lines } => {
+                        let mut scroll_buf =
+                            Vec::with_capacity(24 + (scroll_lines as usize) * 2);
                         let _ = io::Write::write_fmt(
                             &mut scroll_buf,
                             format_args!("\x1b[{};1H", term_rows),
                         );
-                        for _ in 0..need_scroll {
+                        for _ in 0..scroll_lines {
                             scroll_buf.extend_from_slice(b"\r\n");
                         }
                         self.write_all_tty(&scroll_buf)?;
-                        self.origin_row = term_rows.saturating_sub(target) + 1;
                     }
                 }
             }
 
-            self.allocated_rows = target;
+            self.geom.commit_adaptive(plan);
             Ok(())
         }
 
@@ -400,88 +409,76 @@ mod imp {
                 return Ok(());
             }
             let raw_fd = self.fd.as_raw_fd();
-            // SAFETY: `os::Termios` is a `#[repr(C)]` POD struct of integer and byte-array
-            // fields, so an all-zero bit pattern is valid.
-            let mut orig = unsafe { std::mem::zeroed::<os::Termios>() };
-            // SAFETY: `raw_fd` is owned by `self.fd` and `&mut orig` points to a valid,
-            // aligned `os::Termios` matching the compile-time verified platform libc ABI.
-            if unsafe { tcgetattr(raw_fd, &mut orig) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            self.orig_termios = Some(orig);
+            let orig = if let Some(saved) = self.orig_termios {
+                saved
+            } else {
+                // SAFETY: `os::Termios` is a `#[repr(C)]` POD struct of integer and byte-array
+                // fields, so an all-zero bit pattern is valid.
+                let mut saved = unsafe { std::mem::zeroed::<os::Termios>() };
+                // SAFETY: `raw_fd` is owned by `self.fd` and `&mut saved` points to a valid,
+                // aligned `os::Termios` matching the compile-time verified platform libc ABI.
+                if unsafe { tcgetattr(raw_fd, &mut saved) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                saved
+            };
+
             let mut raw = orig;
             raw.c_iflag &= !(os::ICRNL | os::IXON);
             raw.c_lflag &= !(os::ICANON | os::ECHO | os::ISIG | os::IEXTEN);
             raw.c_cc[os::VMIN] = 0;
             raw.c_cc[os::VTIME] = 0;
-            // SAFETY: `raw_fd` is owned by `self.fd` and `&raw` is an initialized `os::Termios`.
-            if unsafe { tcsetattr(raw_fd, os::TCSAFLUSH, &raw) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            set_termios_retry_eintr(raw_fd, os::TCSADRAIN, &raw)?;
+
             // SAFETY: `handle_sigwinch` is an `extern "C"` function that performs only a
             // lock-free `AtomicBool::store`, which is async-signal-safe.
             let prev = unsafe { signal(os::SIGWINCH, handle_sigwinch as *const () as usize) };
-            if prev != SIG_ERR {
-                self.prev_sigwinch = Some(prev);
-            }
-            self.in_raw = true;
+            let installed_sigwinch = if prev == SIG_ERR { None } else { Some(prev) };
 
-            match self.screen_mode {
-                ScreenMode::Alternate => {
-                    self.origin_row = 1;
-                    self.allocated_rows = self.size().rows.max(1);
-                    self.write_all_tty(b"\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")?;
+            match self.init_display_for_raw_mode() {
+                Ok(plan) => {
+                    self.orig_termios = Some(orig);
+                    self.prev_sigwinch = installed_sigwinch;
+                    self.geom.commit_enter(plan);
+                    self.in_raw = true;
+                    Ok(())
                 }
-                ScreenMode::Inline { max_rows, .. } => {
-                    let term_rows = self.size().rows.max(1);
-                    let alloc_rows = max_rows.min(term_rows).max(1);
-                    let fallback_row = term_rows.saturating_sub(alloc_rows) + 1;
-                    let cur_row = self
-                        .query_cursor_position()
-                        .map(|(r, _)| r.clamp(1, term_rows))
-                        .unwrap_or(fallback_row);
-                    let avail = term_rows.saturating_sub(cur_row) + 1;
-                    let origin_row = if avail < alloc_rows {
-                        let need_scroll = alloc_rows - avail;
-                        let mut seq = Vec::with_capacity(40 + (need_scroll as usize) * 2);
-                        // Move to bottom row so each CRLF scrolls up by exactly one line.
-                        let _ =
-                            io::Write::write_fmt(&mut seq, format_args!("\x1b[{};1H", term_rows));
-                        for _ in 0..need_scroll {
-                            seq.extend_from_slice(b"\r\n");
+                Err(err) => {
+                    if let Some(prev_handler) = installed_sigwinch {
+                        // SAFETY: `prev_handler` was returned by `signal(SIGWINCH, ...)` above
+                        // and verified not to equal `SIG_ERR`.
+                        unsafe {
+                            let _ = signal(os::SIGWINCH, prev_handler);
                         }
-                        let origin = term_rows.saturating_sub(alloc_rows) + 1;
-                        let _ = io::Write::write_fmt(
-                            &mut seq,
-                            format_args!("\x1b[{};1H\x1b[J\x1b[?25l", origin),
-                        );
-                        self.write_all_tty(&seq)?;
-                        origin
+                    }
+                    if set_termios_retry_eintr(raw_fd, os::TCSADRAIN, &orig).is_ok() {
+                        self.orig_termios = None;
                     } else {
-                        let seq = format!("\x1b[{};1H\x1b[J\x1b[?25l", cur_row);
-                        self.write_all_tty(seq.as_bytes())?;
-                        cur_row
-                    };
-                    self.origin_row = origin_row;
-                    self.allocated_rows = alloc_rows;
+                        self.orig_termios = Some(orig);
+                    }
+                    Err(err)
                 }
             }
-            Ok(())
         }
 
         fn leave_raw_mode(&mut self) -> io::Result<()> {
-            if !self.in_raw {
+            if !self.in_raw && self.orig_termios.is_none() && self.prev_sigwinch.is_none() {
                 return Ok(());
             }
-            self.in_raw = false;
-            match self.screen_mode {
-                ScreenMode::Alternate => {
-                    let _ = self.write_all_tty(b"\x1b[0m\x1b[?25h\x1b[?1049l");
-                }
-                ScreenMode::Inline { .. } => {
-                    // Clear only the inline region so scrollback above origin_row remains intact.
-                    let seq = format!("\x1b[{};1H\x1b[0m\x1b[J\x1b[?25h", self.origin_row.max(1));
-                    let _ = self.write_all_tty(seq.as_bytes());
+            if self.in_raw {
+                self.in_raw = false;
+                match self.geom.screen_mode {
+                    ScreenMode::Alternate => {
+                        let _ = self.write_all_tty(b"\x1b[0m\x1b[?25h\x1b[?1049l");
+                    }
+                    ScreenMode::Inline { .. } => {
+                        // Clear only the inline region so scrollback above origin_row remains intact.
+                        let seq = format!(
+                            "\x1b[{};1H\x1b[0m\x1b[J\x1b[?25h",
+                            self.geom.inline_origin_row()
+                        );
+                        let _ = self.write_all_tty(seq.as_bytes());
+                    }
                 }
             }
             if let Some(prev) = self.prev_sigwinch.take() {
@@ -491,12 +488,9 @@ mod imp {
                     let _ = signal(os::SIGWINCH, prev);
                 }
             }
-            if let Some(orig) = self.orig_termios.take() {
-                // SAFETY: `self.fd` remains open until `Drop`, and `&orig` holds the saved
-                // `os::Termios` populated by `tcgetattr`.
-                if unsafe { tcsetattr(self.fd.as_raw_fd(), os::TCSAFLUSH, &orig) } != 0 {
-                    return Err(io::Error::last_os_error());
-                }
+            if let Some(orig) = self.orig_termios {
+                set_termios_retry_eintr(self.fd.as_raw_fd(), os::TCSADRAIN, &orig)?;
+                self.orig_termios = None;
             }
             Ok(())
         }
@@ -527,10 +521,8 @@ mod imp {
         }
 
         fn poll_event(&mut self, timeout_ms: i32) -> io::Result<Option<TermEvent>> {
-            if RESIZE_PENDING.swap(false, Ordering::Relaxed) {
-                let sz = self.size();
-                self.clamp_inline_geometry(sz.rows);
-                return Ok(Some(TermEvent::Resize(sz)));
+            if let Some(ev) = self.take_pending_resize() {
+                return Ok(Some(ev));
             }
             if let Some(key) = self.decode_next_key() {
                 return Ok(Some(TermEvent::Key(key)));
@@ -539,12 +531,7 @@ mod imp {
             match poll_tty_readable(raw_fd, timeout_ms)? {
                 PollOutcome::Interrupted => {
                     self.consecutive_zero_reads = 0;
-                    if RESIZE_PENDING.swap(false, Ordering::Relaxed) {
-                        let sz = self.size();
-                        self.clamp_inline_geometry(sz.rows);
-                        return Ok(Some(TermEvent::Resize(sz)));
-                    }
-                    Ok(None)
+                    Ok(self.take_pending_resize())
                 }
                 PollOutcome::Timeout => {
                     self.consecutive_zero_reads = 0;
@@ -578,12 +565,7 @@ mod imp {
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                             self.consecutive_zero_reads = 0;
-                            if RESIZE_PENDING.swap(false, Ordering::Relaxed) {
-                                let sz = self.size();
-                                self.clamp_inline_geometry(sz.rows);
-                                return Ok(Some(TermEvent::Resize(sz)));
-                            }
-                            Ok(None)
+                            Ok(self.take_pending_resize())
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
                         Err(e) => Err(e),

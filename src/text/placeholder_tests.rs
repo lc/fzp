@@ -13,6 +13,8 @@ fn shell_quote_posix_escapes_injection_and_quotes() {
     assert_eq!(shell_quote_posix(b"$(rm -rf /)"), "'$(rm -rf /)'");
     assert_eq!(shell_quote_posix(b"`id`; $HOME"), "'`id`; $HOME'");
     assert_eq!(shell_quote_posix(b"a\xffb"), "'a\u{FFFD}b'");
+    assert_eq!(shell_quote_posix(b"foo\0bar"), "'foobar'");
+    assert_eq!(shell_quote_posix(b"\0a\0'b\0"), "'a'\\''b'");
 }
 
 #[test]
@@ -49,11 +51,11 @@ fn expand_template_core_placeholders_fields_and_flags() {
         "raw=  alpha : beta : gamma   space='  alpha : beta : gamma  '"
     );
 
-    // Escaped braces and non-placeholder shell/awk syntax stay untouched.
-    let esc_cmd = expand_template("awk '{print $1}' \\{} \\{1\\} ${HOME} {{}}", &ctx);
+    // Escaped placeholders strip the escape backslash; non-placeholder braces stay verbatim.
+    let esc_cmd = expand_template("awk '{print $1}' \\{} \\{1} \\\\{} ${HOME} {{}}", &ctx);
     assert_eq!(
         esc_cmd.command,
-        "awk '{print $1}' {} {1} ${HOME} {'  alpha : beta : gamma  '}"
+        "awk '{print $1}' {} {1} \\'  alpha : beta : gamma  ' ${HOME} {'  alpha : beta : gamma  '}"
     );
 }
 
@@ -125,4 +127,83 @@ fn expand_template_temp_files_raii_cleanup() {
     for p in &created_paths {
         assert!(!p.exists(), "temp file {p:?} was not cleaned up on Drop");
     }
+}
+
+#[test]
+fn expand_template_strips_interior_nul_in_quoted_and_raw_modes() {
+    let delim = FieldDelimiter::Byte(b':');
+    let ctx = PlaceholderContext {
+        query: "foo\0bar",
+        current: Some((0, b"left\0part:right\0part")),
+        selected: &[],
+        delimiter: &delim,
+        ansi: false,
+    };
+
+    let cmd = expand_template("cmd {} {r} {1} {r2} {q} {rq}", &ctx);
+    assert!(!cmd.command.contains('\0'));
+    assert_eq!(
+        cmd.command,
+        "cmd 'leftpart:rightpart' leftpart:rightpart 'leftpart' rightpart 'foobar' foobar"
+    );
+}
+
+#[test]
+fn expand_template_preserves_non_placeholder_backslashes_and_handles_double_backslash() {
+    let delim = FieldDelimiter::Whitespace;
+    let ctx = PlaceholderContext {
+        query: "q",
+        current: Some((0, b"val")),
+        selected: &[],
+        delimiter: &delim,
+        ansi: false,
+    };
+
+    assert_eq!(
+        expand_template(r"sed 's/a\{1,3\}/b/'", &ctx).command,
+        r"sed 's/a\{1,3\}/b/'"
+    );
+    assert_eq!(expand_template(r"\{}", &ctx).command, "{}");
+    assert_eq!(expand_template(r"\\{}", &ctx).command, r"\'val'");
+    assert_eq!(expand_template(r"\\\{}", &ctx).command, r"\{}");
+    assert_eq!(expand_template(r"\\\\{}", &ctx).command, r"\\'val'");
+    assert_eq!(expand_template(r"\{foo} \}", &ctx).command, r"\{foo} \}");
+}
+
+#[test]
+fn expand_template_query_fields_use_whitespace_and_s_ranges_preserve_trailing_space() {
+    // Query ranges `{q:N}` tokenize on whitespace even when item delimiter is `:`.
+    let colon = FieldDelimiter::Byte(b':');
+    let ctx_colon = PlaceholderContext {
+        query: "  first:token   second:token  third ",
+        current: Some((0, b"a:b:c")),
+        selected: &[],
+        delimiter: &colon,
+        ansi: false,
+    };
+    let q_cmd = expand_template("echo {q:1} {q:2} {q:2..}", &ctx_colon);
+    assert_eq!(
+        q_cmd.command,
+        "echo 'first:token' 'second:token' 'second:token  third'"
+    );
+
+    // Whitespace-delimited `{s..}` / `{s-1}` / `{s1}` preserve trailing whitespace while
+    // excluding leading whitespace before field 1 (matching `fzf 0.70.0`).
+    let ws = FieldDelimiter::Whitespace;
+    let ctx_ws = PlaceholderContext {
+        query: "",
+        current: Some((0, b"  alpha   beta  ")),
+        selected: &[],
+        delimiter: &ws,
+        ansi: false,
+    };
+    assert_eq!(expand_template("{s..}", &ctx_ws).command, "'alpha   beta  '");
+    assert_eq!(expand_template("{s1}", &ctx_ws).command, "'alpha   '");
+    assert_eq!(expand_template("{s2}", &ctx_ws).command, "'beta  '");
+    assert_eq!(expand_template("{s-1}", &ctx_ws).command, "'beta  '");
+    assert_eq!(expand_template("{s1..2}", &ctx_ws).command, "'alpha   beta  '");
+    assert_eq!(expand_template("{s}", &ctx_ws).command, "'  alpha   beta  '");
+    assert_eq!(expand_template("{..}", &ctx_ws).command, "'alpha   beta'");
+    assert_eq!(expand_template("{1}", &ctx_ws).command, "'alpha'");
+    assert_eq!(expand_template("{-1}", &ctx_ws).command, "'beta'");
 }

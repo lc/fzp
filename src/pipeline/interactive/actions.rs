@@ -1,19 +1,19 @@
-//! `--bind` event dispatch, default key handling, preview synchronization,
-//! and selection/subprocess action helpers for interactive sessions.
+//! `--bind` event dispatch, default key handling, selection, and subprocess
+//! action helpers for interactive sessions.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::domain::{BindAction, BindEvent, InteractiveConfig, LayoutMode};
-use crate::ports::{KeyCode, PreviewRequest, ResultRanker, TerminalBackend};
+use crate::ports::{KeyCode, ResultRanker, TerminalBackend};
 
 use super::super::render::{compute_list_rows, compute_preview_rows};
 use super::query::{
     collect_accepted_items, ensure_ranked_at, expand_for_state, handle_query_edit_key,
     recompute_matches,
 };
-use super::{InteractiveController, InteractiveOutcome, SessionCtx, SessionState};
+use super::{FrameGeometry, InteractiveController, InteractiveOutcome, SessionCtx, SessionState};
 
 /// Maximum chained reactive event dispatches per tick to prevent runaway `--bind` cycles.
 const MAX_REACTIVE_DEPTH: usize = 8;
@@ -53,26 +53,35 @@ impl InteractiveController {
         ctx: &SessionCtx<'_>,
     ) -> io::Result<Option<InteractiveOutcome>> {
         if state.need_result_events {
+            let waiting_for_initial_data = !state.stream_done
+                && state.all_spans.is_empty()
+                && state.query == ctx.ui_cfg.initial_query;
             state.need_result_events = false;
-            let count = state.matches.len();
-            let prev = state.last_match_count;
-            state.last_match_count = Some(count);
 
-            if prev != Some(count) {
+            if !waiting_for_initial_data {
                 if let Some(out) = self.dispatch_event(&BindEvent::Result, state, backend, ctx, 1)? {
                     return Ok(Some(out));
                 }
-                let count_event = match count {
-                    0 => Some(BindEvent::Zero),
-                    1 => Some(BindEvent::One),
-                    _ => None,
-                };
-                if let Some(ev) = count_event {
-                    if let Some(out) = self.dispatch_event(&ev, state, backend, ctx, 1)? {
-                        return Ok(Some(out));
+                if state.stream_done {
+                    let count_event = match state.matches.len() {
+                        0 => Some(BindEvent::Zero),
+                        1 => Some(BindEvent::One),
+                        _ => None,
+                    };
+                    if let Some(ev) = count_event {
+                        if let Some(out) = self.dispatch_event(&ev, state, backend, ctx, 1)? {
+                            return Ok(Some(out));
+                        }
                     }
                 }
             }
+        }
+
+        if state.cursor_pos >= state.matches.len() {
+            state.cursor_pos = state.matches.len().saturating_sub(1);
+        }
+        if !state.matches.is_empty() {
+            ensure_ranked_at(state, state.cursor_pos, self.ranker.as_ref(), ctx);
         }
 
         let cur_focus = state.matches.get(state.cursor_pos).map(|m| m.item_index);
@@ -88,91 +97,28 @@ impl InteractiveController {
         Ok(None)
     }
 
-    pub(super) fn sync_preview(
-        &mut self,
-        state: &mut SessionState,
-        ctx: &SessionCtx<'_>,
-        effective_rows: u16,
-    ) {
-        let Some(ref spec) = ctx.ui_cfg.preview else {
-            return;
-        };
-        if self.preview_runner.is_none() {
-            return;
-        }
-
-        if !state.preview_hidden {
-            let cur_idx = state.matches.get(state.cursor_pos).map(|m| m.item_index);
-            let cur_key = (cur_idx, state.query.clone());
-            if state.last_preview_key.as_ref() != Some(&cur_key) {
-                state.last_preview_key = Some(cur_key);
-                if cur_idx.is_none() {
-                    if let Some(ref mut runner) = self.preview_runner {
-                        runner.cancel();
-                    }
-                    state.preview_lines.clear();
-                    state.preview_running = false;
-                    state.active_preview_cmd = None;
-                    state.dirty = true;
-                } else {
-                    let expanded =
-                        expand_for_state(&spec.command, state, ctx, self.ranker.as_ref());
-                    state.preview_gen = state.preview_gen.wrapping_add(1);
-                    state.preview_scroll = spec.window.scroll_offset;
-                    state.preview_running = true;
-                    if let Some(ref mut runner) = self.preview_runner {
-                        runner.submit(PreviewRequest {
-                            generation: state.preview_gen,
-                            command: expanded.command.clone(),
-                        });
-                    }
-                    // Retain expanded temp files until the next generation replaces them.
-                    state.active_preview_cmd = Some(expanded);
-                    state.dirty = true;
-                }
-            }
-        }
-
-        if let Some(ref mut runner) = self.preview_runner {
-            while let Some(snap) = runner.poll_update() {
-                if snap.generation != state.preview_gen || state.preview_hidden {
-                    continue;
-                }
-                state.preview_lines = snap.lines;
-                state.preview_running = snap.running;
-                if spec.window.follow {
-                    let p_rows = compute_preview_rows(
-                        state.term_size,
-                        effective_rows,
-                        ctx.ui_cfg,
-                        state.preview_hidden,
-                    );
-                    state.preview_scroll = state.preview_lines.len().saturating_sub(p_rows);
-                }
-                state.dirty = true;
-            }
-        }
-    }
-
     pub(super) fn handle_default_key(
         &mut self,
         key: KeyCode,
         state: &mut SessionState,
         backend: &mut dyn TerminalBackend,
         ctx: &SessionCtx<'_>,
-        list_rows: usize,
+        geom: FrameGeometry,
     ) -> io::Result<Option<InteractiveOutcome>> {
         match key {
-            KeyCode::Esc | KeyCode::CtrlC | KeyCode::CtrlG => {
+            KeyCode::Esc | KeyCode::CtrlC | KeyCode::CtrlG | KeyCode::CtrlQ => {
                 return Ok(Some(InteractiveOutcome::Aborted));
             }
             KeyCode::CtrlD => {
                 if state.query.is_empty() {
                     return Ok(Some(InteractiveOutcome::Aborted));
                 }
+                if handle_query_edit_key(KeyCode::Delete, state) {
+                    return self.on_query_changed(state, backend, ctx, 0);
+                }
             }
             KeyCode::Enter => {
-                if state.matches.is_empty() {
+                if !state.has_accepted_items(ctx.ui_cfg) {
                     return Ok(Some(InteractiveOutcome::NoMatch));
                 }
                 let items = collect_accepted_items(state, ctx, self.ranker.as_ref());
@@ -185,23 +131,21 @@ impl InteractiveController {
                 move_cursor(state, ctx.ui_cfg.layout, 1, CursorDir::Down);
             }
             KeyCode::PageUp => {
-                move_cursor(state, ctx.ui_cfg.layout, list_rows, CursorDir::Up);
+                move_cursor(state, ctx.ui_cfg.layout, geom.list_rows, CursorDir::Up);
             }
             KeyCode::PageDown => {
-                move_cursor(state, ctx.ui_cfg.layout, list_rows, CursorDir::Down);
+                move_cursor(state, ctx.ui_cfg.layout, geom.list_rows, CursorDir::Down);
             }
             KeyCode::ShiftUp => {
-                if ctx.ui_cfg.preview.is_some() && !state.preview_hidden {
-                    state.preview_scroll = state.preview_scroll.saturating_sub(1);
-                    state.dirty = true;
-                }
+                self.apply_preview_action(&BindAction::PreviewUp(1), state, ctx, geom.preview_rows);
             }
             KeyCode::ShiftDown => {
-                if ctx.ui_cfg.preview.is_some() && !state.preview_hidden {
-                    let max_s = state.preview_lines.len().saturating_sub(1);
-                    state.preview_scroll = (state.preview_scroll + 1).min(max_s);
-                    state.dirty = true;
-                }
+                self.apply_preview_action(
+                    &BindAction::PreviewDown(1),
+                    state,
+                    ctx,
+                    geom.preview_rows,
+                );
             }
             KeyCode::Tab => {
                 if ctx.ui_cfg.multi && !state.matches.is_empty() {
@@ -289,15 +233,25 @@ impl InteractiveController {
 
             match action {
                 BindAction::Abort => return Ok(Some(InteractiveOutcome::Aborted)),
+                BindAction::Cancel => {
+                    if state.query.is_empty() {
+                        return Ok(Some(InteractiveOutcome::Aborted));
+                    }
+                    state.query.clear();
+                    state.cursor_byte = 0;
+                    if let Some(out) = self.on_query_changed(state, backend, ctx, depth + 1)? {
+                        return Ok(Some(out));
+                    }
+                }
                 BindAction::Accept => {
-                    if state.matches.is_empty() {
+                    if !state.has_accepted_items(ctx.ui_cfg) {
                         return Ok(Some(InteractiveOutcome::NoMatch));
                     }
                     let items = collect_accepted_items(state, ctx, self.ranker.as_ref());
                     return Ok(Some(InteractiveOutcome::Selected(items)));
                 }
                 BindAction::AcceptNonEmpty => {
-                    if !state.matches.is_empty() {
+                    if state.has_accepted_items(ctx.ui_cfg) {
                         let items = collect_accepted_items(state, ctx, self.ranker.as_ref());
                         return Ok(Some(InteractiveOutcome::Selected(items)));
                     }
@@ -346,7 +300,7 @@ impl InteractiveController {
                 }
                 BindAction::SelectAll => {
                     if ctx.ui_cfg.multi {
-                        select_all_matches(state);
+                        select_all_matches(state, self.ranker.as_ref(), ctx);
                     }
                 }
                 BindAction::DeselectAll => {
@@ -356,7 +310,7 @@ impl InteractiveController {
                 }
                 BindAction::ToggleAll => {
                     if ctx.ui_cfg.multi {
-                        toggle_all_matches(state);
+                        toggle_all_matches(state, self.ranker.as_ref(), ctx);
                     }
                 }
                 BindAction::ClearSelection => clear_selection(state),
@@ -406,70 +360,6 @@ impl InteractiveController {
         Ok(None)
     }
 
-    fn apply_preview_action(
-        &mut self,
-        action: &BindAction,
-        state: &mut SessionState,
-        ctx: &SessionCtx<'_>,
-        preview_rows: usize,
-    ) {
-        match action {
-            BindAction::TogglePreview => {
-                if ctx.ui_cfg.preview.is_some() {
-                    state.preview_hidden = !state.preview_hidden;
-                    if state.preview_hidden {
-                        if let Some(ref mut runner) = self.preview_runner {
-                            runner.cancel();
-                        }
-                        state.preview_running = false;
-                    } else {
-                        state.last_preview_key = None;
-                    }
-                    state.dirty = true;
-                }
-            }
-            BindAction::PreviewUp(n) => {
-                state.preview_scroll = state.preview_scroll.saturating_sub(*n);
-                state.dirty = true;
-            }
-            BindAction::PreviewDown(n) => {
-                let max_s = state.preview_lines.len().saturating_sub(1);
-                state.preview_scroll = state.preview_scroll.saturating_add(*n).min(max_s);
-                state.dirty = true;
-            }
-            BindAction::PreviewPageUp => {
-                state.preview_scroll = state.preview_scroll.saturating_sub(preview_rows.max(1));
-                state.dirty = true;
-            }
-            BindAction::PreviewPageDown => {
-                let step = preview_rows.max(1);
-                let max_s = state.preview_lines.len().saturating_sub(preview_rows);
-                state.preview_scroll = state.preview_scroll.saturating_add(step).min(max_s);
-                state.dirty = true;
-            }
-            BindAction::PreviewHalfPageUp => {
-                let step = (preview_rows / 2).max(1);
-                state.preview_scroll = state.preview_scroll.saturating_sub(step);
-                state.dirty = true;
-            }
-            BindAction::PreviewHalfPageDown => {
-                let step = (preview_rows / 2).max(1);
-                let max_s = state.preview_lines.len().saturating_sub(1);
-                state.preview_scroll = state.preview_scroll.saturating_add(step).min(max_s);
-                state.dirty = true;
-            }
-            BindAction::PreviewTop => {
-                state.preview_scroll = 0;
-                state.dirty = true;
-            }
-            BindAction::PreviewBottom => {
-                state.preview_scroll = state.preview_lines.len().saturating_sub(preview_rows);
-                state.dirty = true;
-            }
-            _ => unreachable!("apply_preview_action called only with preview actions"),
-        }
-    }
-
     fn run_execute_foreground(
         &self,
         tpl: &str,
@@ -485,6 +375,7 @@ impl InteractiveController {
         let _ = exec.execute_foreground(&expanded.command);
         backend.resume_after_command()?;
         state.term_size = backend.size();
+        state.last_adaptive_rows = 0;
         state.dirty = true;
         Ok(())
     }
@@ -505,7 +396,7 @@ impl InteractiveController {
         backend: &mut dyn TerminalBackend,
         ctx: &SessionCtx<'_>,
     ) -> io::Result<Option<InteractiveOutcome>> {
-        let Some(exec) = self.action_executor.as_ref() else {
+        let Some(exec) = self.action_executor.as_ref().map(Arc::clone) else {
             return Ok(None);
         };
         let expanded = expand_for_state(tpl, state, ctx, self.ranker.as_ref());
@@ -513,7 +404,12 @@ impl InteractiveController {
         if let Some(ref mut runner) = self.preview_runner {
             runner.cancel();
         }
+        exec.cancel_reloads();
+        // Unlink active preview/reload temp files before execvp replaces the process image.
+        state.active_preview_cmd = None;
+        state.active_reload_cmd = None;
         let _ = backend.leave_raw_mode();
+        state.raw_mode_left = true;
         exec.exec_become(&expanded.command)?;
         Ok(Some(InteractiveOutcome::Aborted))
     }
@@ -570,18 +466,19 @@ fn toggle_current(state: &mut SessionState, ranker: &dyn ResultRanker, ctx: &Ses
             state.selected_set.insert(idx);
             state.selected_order.push(idx);
         }
-        state.last_preview_key = None;
         state.dirty = true;
     }
 }
 
-fn select_all_matches(state: &mut SessionState) {
+fn select_all_matches(state: &mut SessionState, ranker: &dyn ResultRanker, ctx: &SessionCtx<'_>) {
+    if !state.matches.is_empty() {
+        ensure_ranked_at(state, state.matches.len() - 1, ranker, ctx);
+    }
     for m in &state.matches {
         if state.selected_set.insert(m.item_index) {
             state.selected_order.push(m.item_index);
         }
     }
-    state.last_preview_key = None;
     state.dirty = true;
 }
 
@@ -596,12 +493,14 @@ fn deselect_all_matches(state: &mut SessionState) {
         state
             .selected_order
             .retain(|idx| state.selected_set.contains(idx));
-        state.last_preview_key = None;
     }
     state.dirty = true;
 }
 
-fn toggle_all_matches(state: &mut SessionState) {
+fn toggle_all_matches(state: &mut SessionState, ranker: &dyn ResultRanker, ctx: &SessionCtx<'_>) {
+    if !state.matches.is_empty() {
+        ensure_ranked_at(state, state.matches.len() - 1, ranker, ctx);
+    }
     for m in &state.matches {
         if !state.selected_set.remove(&m.item_index) {
             state.selected_set.insert(m.item_index);
@@ -611,13 +510,11 @@ fn toggle_all_matches(state: &mut SessionState) {
     state
         .selected_order
         .retain(|idx| state.selected_set.contains(idx));
-    state.last_preview_key = None;
     state.dirty = true;
 }
 
 fn clear_selection(state: &mut SessionState) {
     state.selected_set.clear();
     state.selected_order.clear();
-    state.last_preview_key = None;
     state.dirty = true;
 }

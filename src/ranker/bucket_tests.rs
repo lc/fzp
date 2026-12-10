@@ -49,13 +49,15 @@ fn gen_items(
         let score = make_score(&mut rng, i);
         let item_len = 1 + (rng.range(max_len as usize) as u32);
         let sort_len = item_len.saturating_sub(rng.range(3) as u32);
-        let pathname_len = 1 + (rng.range(item_len as usize) as u32);
-        let (match_begin, match_end) = if score == 0 && rng.range(2) == 0 {
-            (0, 0)
+        let pathname_base_start = rng.range(item_len as usize) as u32;
+        let (match_begin, match_min_end, match_end) = if score == 0 && rng.range(2) == 0 {
+            (0, 0, 0)
         } else {
             let mb = rng.range(item_len as usize) as u32;
             let me = (mb + 1 + (rng.range(16) as u32)).min(item_len);
-            (mb, me)
+            let span = (me - mb).max(1);
+            let mme = (mb + 1 + (rng.range(span as usize) as u32)).min(me);
+            (mb, mme, me)
         };
         let item_index = if sorted_indices {
             i as u32
@@ -65,10 +67,11 @@ fn gen_items(
         out.push(ScoredItem {
             score,
             match_begin,
+            match_min_end,
             match_end,
             item_len,
             sort_len,
-            pathname_len,
+            pathname_base_start,
             item_index,
             slab_id: 0,
             offset: i as u32,
@@ -164,6 +167,7 @@ fn span_zero_positive_and_pure_negation_zero_score() {
     let mut pure_neg = gen_items(0xBBBB_2222, 20_000, true, |_, _| 0, 200);
     for it in &mut pure_neg {
         it.match_begin = 0;
+        it.match_min_end = 0;
         it.match_end = 0;
     }
     for &tb in tiebreak_sets {
@@ -203,7 +207,7 @@ fn mixed_score_zero_and_positive_or_query_guard() {
     let mut items = Vec::with_capacity(20_000);
     for i in 0..20_000u32 {
         let item_len = 5 + (rng.range(150) as u32);
-        let pathname_len = 1 + (rng.range(item_len as usize) as u32);
+        let pathname_base_start = rng.range(item_len as usize) as u32;
         let is_neg_branch = i % 2 == 0;
         let (score, mb, me) = if is_neg_branch {
             (0, 0, 0)
@@ -216,10 +220,11 @@ fn mixed_score_zero_and_positive_or_query_guard() {
         items.push(ScoredItem {
             score,
             match_begin: mb,
+            match_min_end: me,
             match_end: me,
             item_len,
             sort_len: item_len,
-            pathname_len,
+            pathname_base_start,
             item_index: i,
             slab_id: 0,
             offset: i * 200,
@@ -247,10 +252,11 @@ fn span_65536_exact_u16_boundary_and_huge_i32_span() {
         full_65537.push(ScoredItem {
             score,
             match_begin: i % 10,
+            match_min_end: (i % 10) + 1,
             match_end: (i % 10) + 1,
             item_len: 20 + (i % 50),
             sort_len: 20 + (i % 50),
-            pathname_len: 10,
+            pathname_base_start: 10,
             item_index: i,
             slab_id: 0,
             offset: i,
@@ -327,8 +333,8 @@ fn long_lines_ge_2048_and_all_dir_pathname_matches() {
             40 + (rng.range(100) as u32)
         };
         let sort_len = if long { 3400 } else { item_len };
-        let pathname_len = if long {
-            3200
+        let pathname_base_start = if long {
+            300
         } else {
             10 + (rng.range(30) as u32)
         };
@@ -341,10 +347,11 @@ fn long_lines_ge_2048_and_all_dir_pathname_matches() {
         items.push(ScoredItem {
             score: 80 + (rng.range(5) as i32) * 16,
             match_begin,
+            match_min_end: match_end,
             match_end,
             item_len,
             sort_len,
-            pathname_len,
+            pathname_base_start,
             item_index: i,
             slab_id: 0,
             offset: i,
@@ -365,10 +372,11 @@ fn long_lines_ge_2048_and_all_dir_pathname_matches() {
         all_dir.push(ScoredItem {
             score: 100 + (i % 3) as i32,
             match_begin: 0,
+            match_min_end: 3,
             match_end: 3,
             item_len: 50 + (i % 40),
             sort_len: 50 + (i % 40),
-            pathname_len: 10, // base_start = item_len - 10 >= 40 > match_begin(0) -> u32::MAX
+            pathname_base_start: 40, // match_begin(0) < base_start(40) -> u32::MAX
             item_index: i,
             slab_id: 0,
             offset: i,
@@ -406,10 +414,11 @@ fn end_tiebreak_quantized_bounds_and_monotonicity() {
     let mk_end_item = |me: u32, len: u32, idx: u32| ScoredItem {
         score: 100,
         match_begin: 0,
+        match_min_end: me,
         match_end: me,
         item_len: len,
         sort_len: len,
-        pathname_len: 10,
+        pathname_base_start: 10,
         item_index: idx,
         slab_id: 0,
         offset: idx,
@@ -487,14 +496,51 @@ fn end_tiebreak_quantized_bounds_and_monotonicity() {
         extreme_end.push(ScoredItem {
             score: 100 + ((i % 5) as i32) * 10,
             match_begin: 0,
+            match_min_end: me,
             match_end: me,
             item_len: len,
             sort_len: len,
-            pathname_len: 10,
+            pathname_base_start: 10,
             item_index: i,
             slab_id: 0,
             offset: i,
         });
     }
     assert_matches_reference(&extreme_end, &[TiebreakCriterion::End], true, &[1, 8]);
+}
+
+#[test]
+fn begin_tiebreak_ranks_by_match_min_end_distinct_from_begin_and_end() {
+    // Construct items where `match_min_end` ordering differs from BOTH `match_begin` and
+    // `match_end` across 20k items so Begin2D radix and score-bucket counting sort are verified.
+    let mut items = Vec::with_capacity(20_000);
+    for i in 0..20_000u32 {
+        let (begin, min_end, end) = match i % 3 {
+            // Later begin and largest end, yet smallest min_end -> must win `Begin`.
+            0 => (4 + (i % 5), 6 + (i % 4), 80),
+            // Earliest begin and smallest end, yet middle min_end.
+            1 => (i % 3, 12 + (i % 4), 20),
+            // Middle begin, largest min_end, middle end -> must lose `Begin`.
+            _ => (2 + (i % 3), 25 + (i % 5), 50),
+        };
+        items.push(ScoredItem {
+            score: 100 + ((i % 3) as i32) * 8,
+            match_begin: begin,
+            match_min_end: min_end,
+            match_end: end,
+            item_len: 100,
+            sort_len: 100,
+            pathname_base_start: 0,
+            item_index: i,
+            slab_id: 0,
+            offset: i,
+        });
+    }
+    assert_matches_reference(&items, &[TiebreakCriterion::Begin], true, &[1, 8]);
+    assert_matches_reference(
+        &items,
+        &[TiebreakCriterion::Begin, TiebreakCriterion::Index],
+        true,
+        &[1, 8],
+    );
 }

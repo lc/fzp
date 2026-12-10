@@ -93,8 +93,14 @@ fn root_normalization_and_open_path_cases() {
     assert_eq!(normalize_root("sub"), (b"sub/".to_vec(), true));
     assert_eq!(normalize_root("sub/"), (b"sub/".to_vec(), true));
     assert_eq!(normalize_root("/abs/path/"), (b"/abs/path/".to_vec(), true));
+    assert_eq!(normalize_root("/abs//path/./sub//"), (b"/abs/path/sub/".to_vec(), true));
+    assert_eq!(normalize_root("a//b/./c/."), (b"a/b/c/".to_vec(), true));
+    assert_eq!(normalize_root("/./"), (b"/".to_vec(), true));
+    assert_eq!(normalize_root("//./."), (b"/".to_vec(), true));
     assert_eq!(normalize_root(".."), (b"../".to_vec(), true));
+    assert_eq!(normalize_root(".././sub//x"), (b"../sub/x/".to_vec(), true));
     assert_eq!(normalize_root(".hidden"), (b".hidden/".to_vec(), true));
+    assert_eq!(normalize_root("a/.hidden/b"), (b"a/.hidden/b/".to_vec(), true));
 
     assert_eq!(prefix_to_open_path(b""), b".");
     assert_eq!(prefix_to_open_path(b"/"), b"/");
@@ -471,4 +477,205 @@ fn darwin_reader_invariants() {
     let budget = reader.fd_depth_budget(rec);
     assert!((1..=64).contains(&budget), "unexpected fd budget: {budget}");
     reader.configure_worker_thread();
+}
+
+#[test]
+fn regular_file_walker_root_emits_normalized_path_and_respects_flags() {
+    let tree = TempTree::new("fileroot");
+    fs::create_dir_all(tree.path().join("sub")).unwrap();
+    let rs_file = tree.path().join("sub/main.rs");
+    let txt_file = tree.path().join("sub/notes.txt");
+    fs::write(&rs_file, b"fn main(){}").unwrap();
+    fs::write(&txt_file, b"hello").unwrap();
+
+    let dirty_rs = format!("{}//sub/./main.rs", tree.path().to_string_lossy());
+    let expected_rs = rs_file.to_string_lossy().into_owned();
+    let dirty_txt = format!("{}//sub/./notes.txt", tree.path().to_string_lossy());
+
+    for reader in [
+        default_os_dir_reader(),
+        Arc::new(PortableDirReader::new()) as Arc<dyn OsDirReader>,
+    ] {
+        let walker = ParallelWalker::new(reader);
+
+        let cfg_files = WalkerConfig {
+            roots: vec![dirty_rs.clone()],
+            include_files: true,
+            include_dirs: false,
+            follow_symlinks: true,
+            include_hidden: true,
+            skip_dirs: vec![],
+            walker_threads: Some(2),
+        };
+        let got = collect_sorted(&walker.walk_collect(&cfg_files, &AllowAllPruner, None));
+        assert_eq!(got, BTreeSet::from([expected_rs.clone()]));
+
+        // `--walker=dir` must not emit regular file roots.
+        let cfg_dirs_only = WalkerConfig {
+            include_files: false,
+            include_dirs: true,
+            ..cfg_files.clone()
+        };
+        let got_dirs = collect_sorted(&walker.walk_collect(&cfg_dirs_only, &AllowAllPruner, None));
+        assert!(got_dirs.is_empty());
+
+        // Active prefix pruner matches `.rs` file root and rejects `.txt` file root.
+        let got_pruned_rs = collect_sorted(&walker.walk_collect(&cfg_files, &RustOnlyPruner, None));
+        assert_eq!(got_pruned_rs, BTreeSet::from([expected_rs.clone()]));
+
+        let cfg_txt = WalkerConfig {
+            roots: vec![dirty_txt.clone()],
+            ..cfg_files
+        };
+        let got_pruned_txt = collect_sorted(&walker.walk_collect(&cfg_txt, &RustOnlyPruner, None));
+        assert!(got_pruned_txt.is_empty());
+    }
+}
+
+#[test]
+fn parallel_walker_streaming_callback_panic_propagates_without_deadlock() {
+    let tree = TempTree::new("panic");
+    for d in 0..8 {
+        let dir = tree.path().join(format!("dir_{d}"));
+        fs::create_dir_all(&dir).unwrap();
+        for f in 0..16 {
+            fs::write(dir.join(format!("f_{f}.txt")), b"x").unwrap();
+        }
+    }
+
+    let spy = Arc::new(SpyFdReader::new(default_os_dir_reader(), 16));
+    let spy_for_thread = spy.clone();
+    let root = tree.path().to_string_lossy().into_owned();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+    let handle = std::thread::spawn(move || {
+        let walker = ParallelWalker::new(spy_for_thread);
+        let cfg = WalkerConfig {
+            roots: vec![root],
+            include_files: true,
+            include_dirs: false,
+            follow_symlinks: false,
+            include_hidden: true,
+            skip_dirs: vec![],
+            walker_threads: Some(4),
+        };
+        let cancel = AtomicBool::new(false);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            walker.walk_streaming(&cfg, &AllowAllPruner, &cancel, 4, |_batch| {
+                panic!("simulated consumer panic");
+            });
+        }))
+        .is_err();
+        let _ = done_tx.send(panicked);
+    });
+
+    let panicked = done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("parallel walker deadlocked after worker callback panic");
+    handle.join().unwrap();
+    assert!(panicked, "expected worker panic to propagate to caller");
+    assert_eq!(
+        spy.cur_open.load(Ordering::SeqCst),
+        0,
+        "FD leaked after worker panic"
+    );
+}
+
+/// Wrapper returning `(dev = 0, ino = 0)` to simulate platforms without POSIX inode metadata.
+struct ZeroIdentityReader {
+    inner: Arc<dyn OsDirReader>,
+}
+
+impl OsDirReader for ZeroIdentityReader {
+    fn open_dir(&self, path: &[u8]) -> Option<DirHandle> {
+        self.inner.open_dir(path)
+    }
+    fn open_child_dir(&self, parent: DirHandle, child_name: &[u8]) -> Option<DirHandle> {
+        self.inner.open_child_dir(parent, child_name)
+    }
+    fn close_dir(&self, handle: DirHandle) {
+        self.inner.close_dir(handle)
+    }
+    fn read_dir_batch(
+        &self,
+        handle: DirHandle,
+        buf: &mut [u8],
+        pos: &mut i64,
+        on_entry: &mut dyn FnMut(&[u8], DirEntryKind),
+    ) -> DirBatchStatus {
+        self.inner.read_dir_batch(handle, buf, pos, on_entry)
+    }
+    fn stat_entry(
+        &self,
+        parent: Option<DirHandle>,
+        path_or_name: &[u8],
+        follow: bool,
+    ) -> Option<StatInfo> {
+        self.inner
+            .stat_entry(parent, path_or_name, follow)
+            .map(|s| StatInfo {
+                dev: 0,
+                ino: 0,
+                kind: s.kind,
+            })
+    }
+    fn stat_open_dir(&self, handle: DirHandle) -> Option<StatInfo> {
+        self.inner.stat_open_dir(handle).map(|s| StatInfo {
+            dev: 0,
+            ino: 0,
+            kind: s.kind,
+        })
+    }
+    fn recommended_walker_threads(&self) -> usize {
+        2
+    }
+    fn fd_depth_budget(&self, walker_threads: usize) -> usize {
+        self.inner.fd_depth_budget(walker_threads)
+    }
+    fn read_buffer_size(&self) -> usize {
+        self.inner.read_buffer_size()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn zero_identity_skips_false_cycle_and_canonical_path_id_matches_symlink_target() {
+    use std::os::unix::fs::symlink;
+    let tree = TempTree::new("zeroid");
+    let target_dir = tree.path().join("target_dir");
+    let other_dir = tree.path().join("other_dir");
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::create_dir_all(&other_dir).unwrap();
+    fs::write(target_dir.join("leaf.txt"), b"ok").unwrap();
+    let link = tree.path().join("link_to_target");
+    symlink(&target_dir, &link).unwrap();
+
+    // Canonical path hashing gives identical non-zero identity for a symlink and its target.
+    let id_target = super::os_portable::canonical_path_id(&target_dir);
+    let id_link = super::os_portable::canonical_path_id(&link);
+    let id_other = super::os_portable::canonical_path_id(&other_dir);
+    assert_ne!(id_target, (0, 0));
+    assert_eq!(id_target, id_link);
+    assert_ne!(id_target, id_other);
+
+    // Even when a backend returns `(0, 0)`, acyclic directory symlinks are still followed.
+    let reader = Arc::new(ZeroIdentityReader {
+        inner: Arc::new(PortableDirReader::new()),
+    });
+    let walker = ParallelWalker::new(reader);
+    let cfg = WalkerConfig {
+        roots: vec![tree.path().to_string_lossy().into_owned()],
+        include_files: true,
+        include_dirs: false,
+        follow_symlinks: true,
+        include_hidden: true,
+        skip_dirs: vec![],
+        walker_threads: Some(2),
+    };
+    let got = collect_sorted(&walker.walk_collect(&cfg, &AllowAllPruner, None));
+    let expected_via_link = format!("{}/link_to_target/leaf.txt", tree.path().to_string_lossy());
+    assert!(
+        got.contains(&expected_via_link),
+        "expected followed symlink entry {expected_via_link} in {got:?}"
+    );
 }

@@ -123,6 +123,66 @@ fn parse_char_class(inner: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Returns `Some((negated, body))` when `spec` is a single non-empty `[...]` or `[^...]`
+/// character class whose matching unescaped `]` is the final byte.
+///
+/// Rejects empty classes (`[]`, `[^]`), multi-class specs (`[a][b]`), and escaped closing
+/// brackets (`[a\]`) so callers fall back to literal matching, while permitting a literal `]`
+/// immediately after `[` or `[^` (`[]a]`, `[^]a]`).
+fn find_single_char_class(spec: &str) -> Option<(bool, &str)> {
+    let bytes = spec.as_bytes();
+    let n = bytes.len();
+    if n < 3 || bytes[0] != b'[' || bytes[n - 1] != b']' {
+        return None;
+    }
+    let (negated, body_start) = if bytes[1] == b'^' {
+        (true, 2usize)
+    } else {
+        (false, 1usize)
+    };
+    if body_start >= n - 1 {
+        return None;
+    }
+
+    let mut i = body_start;
+    while i < n {
+        if bytes[i] == b'\\' {
+            if i + 1 >= n {
+                return None;
+            }
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b']' && i > body_start {
+            return if i == n - 1 {
+                Some((negated, &spec[body_start..n - 1]))
+            } else {
+                None
+            };
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Replaces every `\t` escape sequence in `spec` with a literal tab character.
+fn unescape_tabs(spec: &str) -> String {
+    let bytes = spec.as_bytes();
+    let mut out = String::with_capacity(spec.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b't' {
+            out.push('\t');
+            i += 2;
+        } else {
+            let ch = spec[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 /// Parses a `-d` / `--delimiter` specification into a `FieldDelimiter`.
 pub fn parse_delimiter(spec: &str) -> Result<FieldDelimiter, String> {
     if spec.is_empty() {
@@ -131,17 +191,24 @@ pub fn parse_delimiter(spec: &str) -> Result<FieldDelimiter, String> {
     if spec == r"\s+" {
         return Ok(FieldDelimiter::Whitespace);
     }
-    if spec == r"\t" {
-        return Ok(FieldDelimiter::Byte(b'\t'));
-    }
-    if spec.len() == 1 {
-        return Ok(FieldDelimiter::Byte(spec.as_bytes()[0]));
-    }
-    if spec.starts_with('[') && spec.ends_with(']') {
-        let bytes = parse_char_class(&spec[1..spec.len() - 1])?;
+    if let Some((negated, inner)) = find_single_char_class(spec) {
+        let bytes = parse_char_class(inner)?;
+        if negated {
+            let complement: Vec<u8> = (0u8..=255u8).filter(|b| !bytes.contains(b)).collect();
+            return Ok(FieldDelimiter::CharClass(complement));
+        }
         return Ok(FieldDelimiter::CharClass(bytes));
     }
-    Ok(FieldDelimiter::Literal(spec.as_bytes().to_vec()))
+    let unescaped = if spec.contains(r"\t") {
+        Some(unescape_tabs(spec))
+    } else {
+        None
+    };
+    let effective = unescaped.as_deref().unwrap_or(spec);
+    if effective.len() == 1 {
+        return Ok(FieldDelimiter::Byte(effective.as_bytes()[0]));
+    }
+    Ok(FieldDelimiter::Literal(effective.as_bytes().to_vec()))
 }
 
 /// Parses a non-zero signed 1-based field index (`N` or `-N`).
@@ -227,6 +294,26 @@ fn tokenize_byte_into(line: &[u8], delim: u8, out: &mut Vec<TokenSpan>) {
     });
 }
 
+/// Returns the byte length of the first UTF-8 scalar (or maximal invalid subpart) in `slice`.
+#[inline]
+fn utf8_char_step(slice: &[u8]) -> usize {
+    let head = &slice[..slice.len().min(4)];
+    match std::str::from_utf8(head) {
+        Ok(s) => s.chars().next().map_or(1, char::len_utf8),
+        Err(err) => {
+            let valid = err.valid_up_to();
+            if valid > 0 {
+                std::str::from_utf8(&head[..valid])
+                    .ok()
+                    .and_then(|s| s.chars().next())
+                    .map_or(1, char::len_utf8)
+            } else {
+                err.error_len().unwrap_or(head.len()).max(1)
+            }
+        }
+    }
+}
+
 /// Tokenizes `line` according to `delim`, overwriting `out` while reusing its allocation.
 pub fn tokenize_into(line: &[u8], delim: &FieldDelimiter, out: &mut Vec<TokenSpan>) {
     out.clear();
@@ -238,7 +325,7 @@ pub fn tokenize_into(line: &[u8], delim: &FieldDelimiter, out: &mut Vec<TokenSpa
     match delim {
         FieldDelimiter::Whitespace => {
             let mut i = 0usize;
-            while i < n && line[i].is_ascii_whitespace() {
+            while i < n && crate::text::is_fzf_ascii_whitespace(line[i]) {
                 i += 1;
             }
             if i == n {
@@ -247,11 +334,11 @@ pub fn tokenize_into(line: &[u8], delim: &FieldDelimiter, out: &mut Vec<TokenSpa
             // Leading whitespace attaches to token 0 when at least one non-whitespace byte follows.
             let mut start = 0usize;
             loop {
-                while i < n && !line[i].is_ascii_whitespace() {
+                while i < n && !crate::text::is_fzf_ascii_whitespace(line[i]) {
                     i += 1;
                 }
                 let content_end = i;
-                while i < n && line[i].is_ascii_whitespace() {
+                while i < n && crate::text::is_fzf_ascii_whitespace(line[i]) {
                     i += 1;
                 }
                 out.push(TokenSpan {
@@ -314,14 +401,24 @@ pub fn tokenize_into(line: &[u8], delim: &FieldDelimiter, out: &mut Vec<TokenSpa
                 mask[(b >> 6) as usize] |= 1u64 << (b & 63);
             }
             let mut pos = 0usize;
-            for (i, &b) in line.iter().enumerate() {
+            let mut i = 0usize;
+            while i < n {
+                let b = line[i];
                 if (mask[(b >> 6) as usize] & (1u64 << (b & 63))) != 0 {
+                    let step = if b < 0x80 {
+                        1
+                    } else {
+                        utf8_char_step(&line[i..])
+                    };
                     out.push(TokenSpan {
                         start: pos,
-                        end: i + 1,
+                        end: i + step,
                         content_end: i,
                     });
-                    pos = i + 1;
+                    i += step;
+                    pos = i;
+                } else {
+                    i += 1;
                 }
             }
             out.push(TokenSpan {
@@ -391,11 +488,25 @@ fn single_positive_plan(term: &Term, literal: bool, forward: bool) -> QueryPlan 
 }
 
 #[inline]
-fn shift_term_match(mut tm: TermMatch, lo: usize) -> TermMatch {
+fn rune_offset(text: &[u8], byte_off: usize) -> usize {
+    if byte_off == 0 {
+        return 0;
+    }
+    let prefix = &text[..byte_off];
+    if simd::is_all_ascii(prefix) {
+        byte_off
+    } else {
+        crate::text::count_lossy_runes(prefix)
+    }
+}
+
+#[inline]
+fn shift_term_match(mut tm: TermMatch, rune_lo: usize) -> TermMatch {
     if tm.begin < tm.end {
-        let off = lo.min(u32::MAX as usize) as u32;
+        let off = rune_lo.min(u32::MAX as usize) as u32;
         tm.begin = tm.begin.saturating_add(off);
         tm.end = tm.end.saturating_add(off);
+        tm.min_end = tm.min_end.saturating_add(off);
     }
     tm
 }
@@ -455,14 +566,17 @@ fn eval_nth_impl<const TRACE: bool>(
     scratch: &mut MatcherScratch,
     tokens: &mut Vec<TokenSpan>,
     ranges: &mut Vec<(usize, usize)>,
-) -> Option<MatchTrace> {
+) -> Option<(MatchTrace, usize)> {
     if ctx.plan.is_empty() {
-        return Some(MatchTrace {
-            score: 0,
-            begin: 0,
-            end: 0,
-            positions: Vec::new(),
-        });
+        return Some((
+            MatchTrace {
+                score: 0,
+                begin: 0,
+                end: 0,
+                positions: Vec::new(),
+            },
+            0,
+        ));
     }
 
     nth_ranges_into(ctx.text, ctx.transform, tokens, ranges);
@@ -475,12 +589,15 @@ fn eval_nth_impl<const TRACE: bool>(
             .iter()
             .all(|c| c.terms.iter().any(|t| t.inverse));
         return if all_clauses_satisfied {
-            Some(MatchTrace {
-                score: 0,
-                begin: 0,
-                end: 0,
-                positions: Vec::new(),
-            })
+            Some((
+                MatchTrace {
+                    score: 0,
+                    begin: 0,
+                    end: 0,
+                    positions: Vec::new(),
+                },
+                0,
+            ))
         } else {
             None
         };
@@ -494,25 +611,28 @@ fn eval_nth_impl<const TRACE: bool>(
                 .evaluator
                 .eval_plan_trace(ctx.plan, slice, ctx.scheme, scratch)?;
             if lo != 0 && (!tr.positions.is_empty() || tr.begin < tr.end) {
-                tr.begin += lo;
-                tr.end += lo;
+                let rune_lo = rune_offset(ctx.text, lo);
+                tr.begin += rune_lo;
+                tr.end += rune_lo;
                 for p in &mut tr.positions {
                     *p += lo;
                 }
             }
-            return Some(tr);
+            let end = tr.end;
+            return Some((tr, end));
         }
         let tm = ctx.evaluator.eval_plan(ctx.plan, slice, ctx.scheme, scratch)?;
         let shifted = if lo != 0 {
-            shift_term_match(tm, lo)
+            shift_term_match(tm, rune_offset(ctx.text, lo))
         } else {
             tm
         };
-        return Some(term_match_as_trace(shifted));
+        return Some((term_match_as_trace(shifted), shifted.min_end as usize));
     }
 
     let mut total_score: i32 = 0;
     let mut min_begin: usize = usize::MAX;
+    let mut min_end: usize = usize::MAX;
     let mut max_end: usize = 0;
     let mut any_positive = false;
     let mut positions: Vec<usize> = Vec::new();
@@ -540,10 +660,14 @@ fn eval_nth_impl<const TRACE: bool>(
                     tr.begin < tr.end
                 };
                 if has_span {
-                    let b = tr.begin.saturating_add(best_lo);
-                    let e = tr.end.saturating_add(best_lo);
+                    let rune_lo = rune_offset(ctx.text, best_lo);
+                    let b = tr.begin.saturating_add(rune_lo);
+                    let e = tr.end.saturating_add(rune_lo);
                     if b < min_begin {
                         min_begin = b;
+                    }
+                    if e < min_end {
+                        min_end = e;
                     }
                     if e > max_end {
                         max_end = e;
@@ -569,12 +693,15 @@ fn eval_nth_impl<const TRACE: bool>(
         positions.dedup();
     }
 
-    Some(MatchTrace {
-        score: total_score,
-        begin: if any_positive { min_begin } else { 0 },
-        end: if any_positive { max_end } else { 0 },
-        positions,
-    })
+    Some((
+        MatchTrace {
+            score: total_score,
+            begin: if any_positive { min_begin } else { 0 },
+            end: if any_positive { max_end } else { 0 },
+            positions,
+        },
+        if any_positive { min_end } else { 0 },
+    ))
 }
 
 /// Evaluates `plan` against the `--nth` field slices of `text` with `fzf` multi-range semantics.
@@ -599,10 +726,11 @@ pub fn eval_plan_on_nth(
         scheme,
         evaluator,
     };
-    eval_nth_impl::<false>(&ctx, scratch, tokens, ranges).map(|tr| TermMatch {
+    eval_nth_impl::<false>(&ctx, scratch, tokens, ranges).map(|(tr, min_end)| TermMatch {
         score: tr.score,
         begin: tr.begin.min(u32::MAX as usize) as u32,
         end: tr.end.min(u32::MAX as usize) as u32,
+        min_end: min_end.min(u32::MAX as usize) as u32,
     })
 }
 
@@ -626,5 +754,5 @@ pub fn trace_plan_on_nth(
         scheme,
         evaluator,
     };
-    eval_nth_impl::<true>(&ctx, scratch, tokens, ranges)
+    eval_nth_impl::<true>(&ctx, scratch, tokens, ranges).map(|(tr, _)| tr)
 }

@@ -14,13 +14,18 @@ use crate::domain::{
 };
 use crate::ingest::CorpusArena;
 use crate::ports::{CorpusStore, MatcherScratch, PlanEvaluator};
-use crate::text::ansi::{strip_ansi_into, write_ansi_highlighted_line};
+use crate::text::ansi::{
+    next_utf8_unit, rendered_char_width, strip_ansi_into, write_ansi_highlighted_line,
+};
+use crate::text::ansi_fields::apply_with_nth_ansi_into;
 use crate::text::fields::{apply_with_nth_into, trace_plan_on_nth, TokenSpan};
 
 use layout::{compute_layout, draw_border_box, Rect};
 use preview::{render_preview_pane, scroll_indicator};
 
-pub use layout::{compute_list_rows, compute_preview_rows};
+pub use layout::{
+    compute_list_rows, compute_list_rows_at, compute_preview_rows, compute_preview_rows_at,
+};
 
 /// Read-only snapshot of the preview pane state passed to `render_frame`.
 pub struct PreviewView<'a> {
@@ -84,51 +89,11 @@ fn pad_row_tail(buf: &mut Vec<u8>, pad_cols: usize, no_color: bool, is_cur: bool
     }
 }
 
-/// Counts visible characters in an ANSI-stripped byte slice up to `max_cols`, matching
-/// `write_ansi_highlighted_line`'s UTF-8 maximal-subpart unit counting with zero allocations.
-fn count_visible_chars(mut bytes: &[u8], max_cols: usize) -> usize {
-    let mut cols = 0usize;
-    while !bytes.is_empty() && cols < max_cols {
-        match std::str::from_utf8(bytes) {
-            Ok(valid) => {
-                cols += valid.chars().take(max_cols - cols).count();
-                break;
-            }
-            Err(err) => {
-                let valid_up_to = err.valid_up_to();
-                if valid_up_to > 0 {
-                    let valid = std::str::from_utf8(&bytes[..valid_up_to]).unwrap();
-                    cols += valid.chars().take(max_cols - cols).count();
-                    if cols >= max_cols {
-                        break;
-                    }
-                }
-                let err_len = err.error_len().unwrap_or(bytes.len() - valid_up_to).max(1);
-                cols += 1;
-                bytes = &bytes[valid_up_to + err_len..];
-            }
-        }
-    }
-    cols.min(max_cols)
-}
-
-/// Writes `text` clipped to at most `max_cols` visible characters (replacing control chars with
-/// spaces) and returns the number of columns written.
+/// Writes `text` clipped to at most `max_cols` terminal display cells (replacing control chars
+/// with spaces) and returns the number of display columns written.
+#[inline]
 fn write_clipped_str(buf: &mut Vec<u8>, text: &str, max_cols: usize) -> usize {
-    let mut written = 0usize;
-    for ch in text.chars() {
-        if written >= max_cols {
-            break;
-        }
-        if ch.is_control() {
-            buf.push(b' ');
-        } else {
-            let mut tmp = [0u8; 4];
-            buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
-        }
-        written += 1;
-    }
-    written
+    write_highlighted_line(buf, text.as_bytes(), &[], max_cols, true, false)
 }
 
 /// Renders a single frame into `buf` with explicit `\x1b[row;colH` positioning relative to
@@ -165,11 +130,6 @@ pub fn render_frame(
         draw_border_box(buf, layout.outer, view.ui_cfg.border, None, no_color);
     }
 
-    let mut strip_scratch: Vec<u8> = Vec::new();
-    let mut with_nth_scratch: Vec<u8> = Vec::new();
-    let mut token_scratch: Vec<TokenSpan> = Vec::new();
-    let mut range_scratch: Vec<(usize, usize)> = Vec::new();
-
     if let (Some(pv), Some(pv_box), Some(pv_content)) = (
         view.preview.as_ref().filter(|p| !p.hidden),
         layout.preview_box,
@@ -179,7 +139,7 @@ pub fn render_frame(
             let label = scroll_indicator(pv);
             draw_border_box(buf, pv_box, pv.spec.border, label.as_deref(), no_color);
         }
-        render_preview_pane(buf, pv_content, pv, no_color, &mut strip_scratch);
+        render_preview_pane(buf, pv_content, pv, no_color);
     }
 
     let list = layout.list;
@@ -251,10 +211,18 @@ pub fn render_frame(
         } else {
             view.header_lines[i - view.ui_cfg.header.len()].as_slice()
         };
-        render_header_row(buf, list, header_start_row + i, hbytes, view, &mut strip_scratch);
+        render_header_row(buf, list, header_start_row + i, hbytes, view);
     }
 
-    let fast_path = !view.search_cfg.ansi && view.search_cfg.field_transform.is_identity();
+    let mut strip_scratch: Vec<u8> = Vec::new();
+    let mut with_nth_scratch: Vec<u8> = Vec::new();
+    let mut token_scratch: Vec<TokenSpan> = Vec::new();
+    let mut range_scratch: Vec<(usize, usize)> = Vec::new();
+
+    let ansi = view.search_cfg.ansi;
+    let has_with_nth = !view.search_cfg.field_transform.with_nth.is_empty();
+    let is_identity = view.search_cfg.field_transform.is_identity();
+
     for r in 0..list_rows {
         let row_y = list_start_row + r;
         let mi = match view.ui_cfg.layout {
@@ -280,9 +248,32 @@ pub fn render_frame(
         }
 
         let raw = view.arena.get_bytes(item.span());
-        if fast_path {
+        if !ansi {
+            let display = if has_with_nth {
+                apply_with_nth_into(
+                    raw,
+                    &view.search_cfg.field_transform,
+                    &mut token_scratch,
+                    &mut with_nth_scratch,
+                )
+            } else {
+                raw
+            };
             let trace = if !view.plan.is_empty() {
-                evaluator.eval_plan_trace(view.plan, raw, view.search_cfg.scheme, scratch)
+                if is_identity {
+                    evaluator.eval_plan_trace(view.plan, display, view.search_cfg.scheme, scratch)
+                } else {
+                    trace_plan_on_nth(
+                        view.plan,
+                        display,
+                        &view.search_cfg.field_transform,
+                        view.search_cfg.scheme,
+                        evaluator,
+                        scratch,
+                        &mut token_scratch,
+                        &mut range_scratch,
+                    )
+                }
             } else {
                 None
             };
@@ -291,19 +282,21 @@ pub fn render_frame(
                 .map(|t| t.positions.as_slice())
                 .unwrap_or(&[]);
             let written =
-                write_highlighted_line(buf, raw, positions, max_text_cols, no_color, is_cur);
+                write_highlighted_line(buf, display, positions, max_text_cols, no_color, is_cur);
             pad_row_tail(buf, max_text_cols.saturating_sub(written), no_color, is_cur);
         } else {
-            let display_raw = apply_with_nth_into(
-                raw,
-                &view.search_cfg.field_transform,
-                &mut token_scratch,
-                &mut with_nth_scratch,
-            );
-            let stripped = if view.search_cfg.ansi {
-                strip_ansi_into(display_raw, &mut strip_scratch)
+            let (display_raw, stripped): (&[u8], &[u8]) = if has_with_nth {
+                apply_with_nth_ansi_into(
+                    raw,
+                    &view.search_cfg.field_transform.delimiter,
+                    &view.search_cfg.field_transform.with_nth,
+                    &mut with_nth_scratch,
+                    &mut strip_scratch,
+                );
+                (with_nth_scratch.as_slice(), strip_scratch.as_slice())
             } else {
-                display_raw
+                let s = strip_ansi_into(raw, &mut strip_scratch);
+                (raw, s)
             };
             let trace = if !view.plan.is_empty() {
                 trace_plan_on_nth(
@@ -323,7 +316,7 @@ pub fn render_frame(
                 .as_ref()
                 .map(|t| t.positions.as_slice())
                 .unwrap_or(&[]);
-            write_ansi_highlighted_line(
+            let written = write_ansi_highlighted_line(
                 buf,
                 display_raw,
                 positions,
@@ -331,7 +324,6 @@ pub fn render_frame(
                 no_color,
                 is_cur,
             );
-            let written = count_visible_chars(stripped, max_text_cols);
             pad_row_tail(buf, max_text_cols.saturating_sub(written), no_color, is_cur);
         }
     }
@@ -358,30 +350,44 @@ fn render_prompt_row(buf: &mut Vec<u8>, list: Rect, row: usize, view: &RenderVie
     }
 
     let rem = list.w.saturating_sub(prompt_written);
-    let cursor_char_col = query[..safe_cursor].chars().count();
+    let cursor_cell_col: usize = query[..safe_cursor]
+        .chars()
+        .map(rendered_char_width)
+        .sum();
     if rem == 0 {
         return list.x + list.w.saturating_sub(1);
     }
 
-    let scroll_q = if cursor_char_col >= rem {
-        cursor_char_col.saturating_sub(rem.saturating_sub(1))
+    let (start_byte, scroll_cells) = if cursor_cell_col >= rem {
+        let target = cursor_cell_col.saturating_sub(rem.saturating_sub(1));
+        let mut cells = 0usize;
+        let mut byte_pos = 0usize;
+        for (idx, ch) in query[..safe_cursor].char_indices() {
+            let w = rendered_char_width(ch);
+            if cells >= target && w > 0 {
+                byte_pos = idx;
+                break;
+            }
+            cells += w;
+            byte_pos = idx + ch.len_utf8();
+        }
+        while byte_pos < query.len() {
+            let ch = query[byte_pos..].chars().next().unwrap();
+            if rendered_char_width(ch) == 0 {
+                byte_pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        (byte_pos, cells)
     } else {
-        0
+        (0, 0)
     };
 
-    let mut query_written = 0usize;
-    for ch in query.chars().skip(scroll_q).take(rem) {
-        if ch.is_control() {
-            buf.push(b' ');
-        } else {
-            let mut tmp = [0u8; 4];
-            buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
-        }
-        query_written += 1;
-    }
+    let query_written = write_clipped_str(buf, &query[start_byte..], rem);
     push_spaces(buf, rem.saturating_sub(query_written));
 
-    let rel_cursor = (prompt_written + cursor_char_col.saturating_sub(scroll_q))
+    let rel_cursor = (prompt_written + cursor_cell_col.saturating_sub(scroll_cells))
         .min(list.w.saturating_sub(1));
     list.x + rel_cursor
 }
@@ -392,7 +398,6 @@ fn render_header_row(
     row: usize,
     hbytes: &[u8],
     view: &RenderView<'_>,
-    strip_scratch: &mut Vec<u8>,
 ) {
     let no_color = view.ui_cfg.no_color;
     move_to(buf, row, list.x);
@@ -406,25 +411,18 @@ fn render_header_row(
         return;
     }
 
-    if view.search_cfg.ansi || hbytes.contains(&0x1b) {
-        write_ansi_highlighted_line(buf, hbytes, &[], text_w, no_color, false);
-        let stripped = strip_ansi_into(hbytes, strip_scratch);
-        let written = count_visible_chars(stripped, text_w);
-        if !no_color {
-            buf.extend_from_slice(b"\x1b[0m");
-        }
-        push_spaces(buf, list.w.saturating_sub(indent + written));
-    } else {
-        if !no_color {
-            buf.extend_from_slice(b"\x1b[36m");
-        }
-        let text = String::from_utf8_lossy(hbytes);
-        let written = write_clipped_str(buf, &text, text_w);
-        if !no_color {
-            buf.extend_from_slice(b"\x1b[0m");
-        }
-        push_spaces(buf, list.w.saturating_sub(indent + written));
+    if !no_color {
+        buf.extend_from_slice(b"\x1b[36m");
     }
+    let written = if view.search_cfg.ansi {
+        write_ansi_highlighted_line(buf, hbytes, &[], text_w, no_color, false)
+    } else {
+        write_highlighted_line(buf, hbytes, &[], text_w, true, false)
+    };
+    if !no_color {
+        buf.extend_from_slice(b"\x1b[0m");
+    }
+    push_spaces(buf, list.w.saturating_sub(indent + written));
 }
 
 fn write_row_gutter(
@@ -452,20 +450,24 @@ fn write_row_gutter(
         return 0;
     }
 
-    if is_cur && !no_color {
-        buf.extend_from_slice(b"\x1b[48;5;236m\x1b[1;31m> \x1b[0m\x1b[48;5;236m");
-    } else if is_cur {
-        buf.extend_from_slice(b"> ");
-    } else if is_sel && !no_color {
-        buf.extend_from_slice(b"\x1b[1;35m* \x1b[0m");
-    } else if is_sel {
-        buf.extend_from_slice(b"* ");
-    } else {
-        buf.extend_from_slice(b"  ");
+    match (is_cur, is_sel, no_color) {
+        (true, true, false) => {
+            buf.extend_from_slice(b"\x1b[48;5;236m\x1b[1;31m>\x1b[1;35m*\x1b[0m\x1b[48;5;236m");
+        }
+        (true, true, true) => buf.extend_from_slice(b">*"),
+        (true, false, false) => {
+            buf.extend_from_slice(b"\x1b[48;5;236m\x1b[1;31m> \x1b[0m\x1b[48;5;236m");
+        }
+        (true, false, true) => buf.extend_from_slice(b"> "),
+        (false, true, false) => buf.extend_from_slice(b"\x1b[1;35m* \x1b[0m"),
+        (false, true, true) => buf.extend_from_slice(b"* "),
+        (false, false, _) => buf.extend_from_slice(b"  "),
     }
     list_w - 2
 }
 
+/// Renders raw `bytes` into `buf` using maximal-subpart UTF-8 decoding so byte offsets align
+/// 1:1 with matcher `positions`, clipping strictly to `max_cols` terminal display cells.
 fn write_highlighted_line(
     buf: &mut Vec<u8>,
     bytes: &[u8],
@@ -474,15 +476,25 @@ fn write_highlighted_line(
     no_color: bool,
     is_cur: bool,
 ) -> usize {
-    let text = String::from_utf8_lossy(bytes);
+    if max_cols == 0 || bytes.is_empty() {
+        return 0;
+    }
+
     let mut pos_ptr = 0usize;
+    let mut byte_idx = 0usize;
     let mut col = 0usize;
     let mut in_hl = false;
 
-    for (byte_idx, ch) in text.char_indices() {
-        if col >= max_cols {
+    while byte_idx < bytes.len() {
+        let (unit_len, ch_opt) = next_utf8_unit(&bytes[byte_idx..]);
+        let w = match ch_opt {
+            Some(ch) => rendered_char_width(ch),
+            None => 1,
+        };
+        if w > 0 && col + w > max_cols {
             break;
         }
+
         while pos_ptr < positions.len() && positions[pos_ptr] < byte_idx {
             pos_ptr += 1;
         }
@@ -500,13 +512,15 @@ fn write_highlighted_line(
                 in_hl = false;
             }
         }
-        if ch.is_control() {
-            buf.push(b' ');
-        } else {
-            let mut tmp = [0u8; 4];
-            buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+
+        match ch_opt {
+            Some(ch) if ch.is_control() => buf.push(b' '),
+            Some(_) => buf.extend_from_slice(&bytes[byte_idx..byte_idx + unit_len]),
+            None => buf.extend_from_slice("\u{FFFD}".as_bytes()),
         }
-        col += 1;
+
+        byte_idx += unit_len;
+        col += w;
     }
     col
 }

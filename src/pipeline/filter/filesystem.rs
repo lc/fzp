@@ -17,8 +17,9 @@ use super::super::scan::{
 };
 use super::{FilterPipeline, FilterStats};
 
-/// Pass-through pruner used when line transforms (`--ansi`, `--nth`, `--with-nth`) are
-/// active so raw path-prefix pruning cannot reject lines whose fields still match.
+/// Pass-through pruner used when line transforms (`--ansi`, `--nth`, `--with-nth`),
+/// empty queries, or `--header-lines` are active so raw path-prefix pruning cannot
+/// drop candidates before field projection or header skipping.
 struct NoopPrefixPruner;
 
 impl PrefixPruner for NoopPrefixPruner {
@@ -116,12 +117,15 @@ impl FilterPipeline {
             return Ok(FilterStats { matched_count });
         }
 
-        // Disable prefix pruning when line transforms are active so --nth/--with-nth cannot false-negative.
-        let pruner: Arc<dyn PrefixPruner> = if config.has_line_transforms() || plan.is_empty() {
-            Arc::new(NoopPrefixPruner)
-        } else {
-            (self.pruner_factory)(&plan)
-        };
+        // Disable prefix pruning when line transforms, empty queries, or `--header-lines` are
+        // active so `--nth`/`--with-nth` cannot false-negative and header lines are skipped
+        // from the unfiltered walk order.
+        let pruner: Arc<dyn PrefixPruner> =
+            if config.has_line_transforms() || plan.is_empty() || config.header_lines > 0 {
+                Arc::new(NoopPrefixPruner)
+            } else {
+                (self.pruner_factory)(&plan)
+            };
 
         let batches = walker.walk_collect(walker_config, pruner.as_ref(), None);
         let (arena, spans) = CorpusArena::from_walked_batches(batches);

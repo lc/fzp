@@ -299,6 +299,9 @@ fn trimmed_char_len_ascii_hint_matches_trimmed_char_len() {
         b"  src/main.rs  ",
         b"\tsrc/main.rs\n",
         b"\x0bfoo",
+        b"foo\x0b",
+        b"\x0b \t\x0b",
+        "\x0bfoö".as_bytes(),
         "src/café/résumé.rs".as_bytes(),
         "  café  ".as_bytes(),
     ];
@@ -307,4 +310,11 @@ fn trimmed_char_len_ascii_hint_matches_trimmed_char_len() {
         assert_eq!(trimmed_char_len_ascii_hint(c, ascii), trimmed_char_len(c));
         assert_eq!(trimmed_char_len_ascii_hint(c, false), trimmed_char_len(c));
     }
+
+    assert_eq!(trimmed_char_len(b"\x0bfoo"), 3);
+    assert_eq!(trimmed_char_len("\x0bfoö".as_bytes()), 3);
+    assert_eq!(trimmed_char_len(b"foo\x0b"), 3);
+    assert_eq!(trimmed_char_len(b"\x0b \t\x0b"), 0);
+    assert_eq!(trimmed_char_len_ascii_hint(b"\x0bfoo", true), 3);
+    assert_eq!(trimmed_char_len_ascii_hint("\x0bfoö".as_bytes(), false), 3);
 }

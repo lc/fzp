@@ -1,8 +1,8 @@
 //! Parsers for `--bind`, `--expect`, `--height`, `--border`, and `--preview-window`.
 
 use crate::domain::{
-    BindAction, BindEvent, BorderStyle, HeightSpec, KeyBinding, KeyCode, PreviewPosition,
-    PreviewWindowSpec,
+    BindAction, BindEvent, BorderStyle, ExpectKey, HeightSpec, KeyBinding, KeyCode,
+    PreviewPosition, PreviewWindowSpec,
 };
 
 pub fn parse_key_name(s: &str) -> Result<KeyCode, String> {
@@ -23,6 +23,7 @@ pub fn parse_key_name(s: &str) -> Result<KeyCode, String> {
         "tab" | "ctrl-i" => return Ok(KeyCode::Tab),
         "btab" | "shift-tab" => return Ok(KeyCode::BackTab),
         "bspace" | "bs" | "backspace" => return Ok(KeyCode::Backspace),
+        "alt-bspace" | "alt-bs" | "alt-backspace" => return Ok(KeyCode::AltBackspace),
         "del" | "delete" => return Ok(KeyCode::Delete),
         "space" => return Ok(KeyCode::Char(' ')),
         "alt-space" => return Ok(KeyCode::AltChar(' ')),
@@ -115,13 +116,18 @@ fn matching_close_delim(open: u8) -> Option<u8> {
         b'[' => Some(b']'),
         b'{' => Some(b'}'),
         b'<' => Some(b'>'),
-        b'~' => Some(b'~'),
+        b'!' | b'@' | b'#' | b'$' | b'%' | b'^' | b'&' | b'*' | b';' | b'/' | b'|' | b'~' => {
+            Some(open)
+        }
         _ => None,
     }
 }
 
-/// Scans a delimited action argument starting at `open_pos` (which points at `open`),
-/// respecting nested paired delimiters, backslash escapes, and single/double quotes.
+/// Scans a delimited action argument starting at `open_pos` (which points at `open`).
+///
+/// Paired delimiters (`()[]{}<>`) track balanced delimiter nesting without quote or backslash
+/// swallowing (matching `fzf`, so `change-prompt(Don't> )` and `change-prompt(C:\)` close cleanly).
+/// Symmetric delimiters (`!@#$%^&*;/|~`) end at the next identical byte.
 /// Returns `(arg_slice, next_pos_after_close)`.
 fn scan_delimited_arg(spec: &str, open_pos: usize) -> Result<(&str, usize), String> {
     let bytes = spec.as_bytes();
@@ -132,49 +138,12 @@ fn scan_delimited_arg(spec: &str, open_pos: usize) -> Result<(&str, usize), Stri
     let start = open_pos + 1;
     let mut i = start;
     let mut depth: usize = 1;
-    let mut in_sq = false;
-    let mut in_dq = false;
 
     while i < bytes.len() {
         let b = bytes[i];
-        if in_sq {
-            if b == b'\'' {
-                in_sq = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_dq {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_dq = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        if b == b'\'' {
-            in_sq = true;
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            in_dq = true;
-            i += 1;
-            continue;
-        }
         if nested && b == open {
             depth += 1;
-            i += 1;
-            continue;
-        }
-        if b == close {
+        } else if b == close {
             depth -= 1;
             if depth == 0 {
                 return Ok((&spec[start..i], i + 1));
@@ -214,9 +183,13 @@ fn build_bind_action(name: &str, arg: Option<&str>) -> Result<BindAction, String
     };
 
     match lower.as_str() {
-        "abort" | "cancel" => {
+        "abort" => {
             reject_arg()?;
             Ok(BindAction::Abort)
+        }
+        "cancel" => {
+            reject_arg()?;
+            Ok(BindAction::Cancel)
         }
         "accept" => {
             reject_arg()?;
@@ -282,7 +255,7 @@ fn build_bind_action(name: &str, arg: Option<&str>) -> Result<BindAction, String
             reject_arg()?;
             Ok(BindAction::ToggleAll)
         }
-        "clear-selection" => {
+        "clear-selection" | "clear-multi" => {
             reject_arg()?;
             Ok(BindAction::ClearSelection)
         }
@@ -351,12 +324,17 @@ fn parse_optional_scroll_count(name: &str, arg: Option<&str>) -> Result<usize, S
     }
 }
 
+fn is_alt_space_token(s: &str) -> bool {
+    s.len() == 5 && s[..4].eq_ignore_ascii_case("alt-") && s.as_bytes()[4] == b' '
+}
+
 /// Parses a comma-separated `--bind` specification into a list of `KeyBinding` rules.
 ///
 /// Each rule has the form `event:action[+action...]`, where parameterized command actions
 /// (`execute`, `execute-silent`, `reload`, `become`, `change-prompt`) accept arguments
-/// delimited by `(...)`, `[...]`, `{...}`, `<...>`, `~...~`, or `:rest-of-spec`, and
-/// `preview-up` / `preview-down` accept an optional delimited line count (e.g. `preview-up(3)`).
+/// delimited by paired (`(...)`, `[...]`, `{...}`, `<...>`) or symmetric (`!@#$%^&*;/|~`)
+/// delimiters, or `:rest-of-spec`, and `preview-up` / `preview-down` accept an optional
+/// delimited line count (e.g. `preview-up(3)`).
 pub fn parse_bind_spec(spec: &str) -> Result<Vec<KeyBinding>, String> {
     let bytes = spec.as_bytes();
     let len = bytes.len();
@@ -365,6 +343,10 @@ pub fn parse_bind_spec(spec: &str) -> Result<Vec<KeyBinding>, String> {
 
     while pos < len {
         while pos < len && bytes[pos].is_ascii_whitespace() {
+            // Preserve a literal space key binding (` :abort`).
+            if bytes[pos] == b' ' && pos + 1 < len && bytes[pos + 1] == b':' {
+                break;
+            }
             pos += 1;
         }
         if pos >= len {
@@ -372,22 +354,39 @@ pub fn parse_bind_spec(spec: &str) -> Result<Vec<KeyBinding>, String> {
         }
 
         let ev_start = pos;
-        while pos < len && bytes[pos] != b':' {
+        if bytes[pos] == b':' {
+            // Literal `:` key binding (`::abort`).
             pos += 1;
+        } else {
+            while pos < len && bytes[pos] != b':' {
+                pos += 1;
+            }
+            if pos + 1 < len
+                && bytes[pos] == b':'
+                && bytes[pos + 1] == b':'
+                && spec[ev_start..pos].eq_ignore_ascii_case("alt-")
+            {
+                pos += 1;
+            }
         }
-        if pos >= len {
+        if pos >= len || bytes[pos] != b':' {
             return Err(format!(
                 "missing ':' in --bind rule '{}'",
                 &spec[ev_start..]
             ));
         }
-        let event_str = spec[ev_start..pos].trim();
+        let raw_event = &spec[ev_start..pos];
+        let event_str = if raw_event == " " || is_alt_space_token(raw_event) {
+            raw_event
+        } else {
+            raw_event.trim()
+        };
         let event = parse_bind_event(event_str)?;
         pos += 1;
 
         let mut actions = Vec::new();
         loop {
-            while pos < len && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
+            while pos < len && bytes[pos].is_ascii_whitespace() {
                 pos += 1;
             }
             let act_start = pos;
@@ -421,7 +420,7 @@ pub fn parse_bind_spec(spec: &str) -> Result<Vec<KeyBinding>, String> {
 
             actions.push(build_bind_action(act_name, arg)?);
 
-            while pos < len && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
+            while pos < len && bytes[pos].is_ascii_whitespace() {
                 pos += 1;
             }
             if pos >= len {
@@ -451,14 +450,31 @@ pub fn parse_bind_spec(spec: &str) -> Result<Vec<KeyBinding>, String> {
     Ok(out)
 }
 
-pub fn parse_expect_spec(spec: &str) -> Result<Vec<KeyCode>, String> {
+fn normalize_expect_token(part: &str) -> &str {
+    if part == " " {
+        return " ";
+    }
+    let trimmed_start = part.trim_start();
+    if is_alt_space_token(trimmed_start) {
+        return trimmed_start;
+    }
+    part.trim()
+}
+
+/// Parses a comma-separated `--expect` key list, retaining user-supplied key spellings
+/// and rejecting empty or malformed entries.
+pub fn parse_expect_spec(spec: &str) -> Result<Vec<ExpectKey>, String> {
+    if spec.is_empty() {
+        return Err("empty --expect key list".to_string());
+    }
     let mut out = Vec::new();
     for part in spec.split(',') {
-        let trimmed = part.trim();
-        if trimmed.is_empty() {
-            continue;
+        let token = normalize_expect_token(part);
+        if token.is_empty() {
+            return Err(format!("empty key entry in --expect '{}'", spec));
         }
-        out.push(parse_key_name(trimmed)?);
+        let key = parse_key_name(token)?;
+        out.push(ExpectKey::new(key, token));
     }
     Ok(out)
 }
@@ -522,199 +538,74 @@ pub fn parse_border_style(spec: &str) -> Result<BorderStyle, String> {
     }
 }
 
-pub fn parse_preview_window(spec: &str) -> Result<PreviewWindowSpec, String> {
-    let mut win = PreviewWindowSpec::default();
-    for raw_tok in spec.split(':') {
+/// Overlays tokens from `spec` (delimited by `:` or `,`) onto `win` atomically.
+pub fn parse_preview_window_into(win: &mut PreviewWindowSpec, spec: &str) -> Result<(), String> {
+    let mut next = win.clone();
+    for raw_tok in spec.split([':', ',']) {
         let tok = raw_tok.trim();
         if tok.is_empty() {
             continue;
         }
         let lower = tok.to_ascii_lowercase();
         match lower.as_str() {
-            "right" => win.position = PreviewPosition::Right,
-            "left" => win.position = PreviewPosition::Left,
-            "up" | "top" => win.position = PreviewPosition::Up,
-            "down" | "bottom" => win.position = PreviewPosition::Down,
-            "hidden" => win.hidden = true,
-            "nohidden" => win.hidden = false,
-            "wrap" => win.wrap = true,
-            "nowrap" => win.wrap = false,
-            "follow" => win.follow = true,
-            "nofollow" => win.follow = false,
-            "border" | "border-rounded" => win.border = BorderStyle::Rounded,
-            "border-sharp" => win.border = BorderStyle::Sharp,
-            "border-bold" => win.border = BorderStyle::Bold,
-            "border-double" => win.border = BorderStyle::Double,
-            "border-horizontal" => win.border = BorderStyle::Horizontal,
-            "border-vertical" => win.border = BorderStyle::Vertical,
-            "border-top" => win.border = BorderStyle::Top,
-            "border-bottom" => win.border = BorderStyle::Bottom,
-            "border-left" => win.border = BorderStyle::Left,
-            "border-right" => win.border = BorderStyle::Right,
-            "border-none" | "noborder" => win.border = BorderStyle::None,
+            "right" => next.position = PreviewPosition::Right,
+            "left" => next.position = PreviewPosition::Left,
+            "up" | "top" => next.position = PreviewPosition::Up,
+            "down" | "bottom" => next.position = PreviewPosition::Down,
+            "hidden" => next.hidden = true,
+            "nohidden" => next.hidden = false,
+            "wrap" => next.wrap = true,
+            "nowrap" => next.wrap = false,
+            "follow" => next.follow = true,
+            "nofollow" => next.follow = false,
+            "border" | "border-rounded" => next.border = BorderStyle::Rounded,
+            "border-sharp" => next.border = BorderStyle::Sharp,
+            "border-bold" => next.border = BorderStyle::Bold,
+            "border-double" => next.border = BorderStyle::Double,
+            "border-horizontal" => next.border = BorderStyle::Horizontal,
+            "border-vertical" => next.border = BorderStyle::Vertical,
+            "border-top" => next.border = BorderStyle::Top,
+            "border-bottom" => next.border = BorderStyle::Bottom,
+            "border-left" => next.border = BorderStyle::Left,
+            "border-right" => next.border = BorderStyle::Right,
+            "border-none" | "noborder" => next.border = BorderStyle::None,
             _ => {
                 if let Some(off_str) = tok.strip_prefix('+') {
                     let off: usize = off_str
                         .parse()
                         .map_err(|_| format!("invalid --preview-window scroll offset '{}'", tok))?;
-                    win.scroll_offset = off;
+                    // Preview scroll offsets are 1-based (`+0` and `+1` both map to row 0).
+                    next.scroll_offset = off.saturating_sub(1);
                 } else if let Some(pct_str) = tok.strip_suffix('%') {
                     let pct: u8 = pct_str
                         .parse()
                         .map_err(|_| format!("invalid --preview-window size '{}'", tok))?;
-                    if pct == 0 || pct > 100 {
+                    if pct > 100 {
                         return Err(format!(
-                            "invalid --preview-window size '{}': expected 1%..=100%",
+                            "invalid --preview-window size '{}': expected 0%..=100%",
                             tok
                         ));
                     }
-                    win.size_percent = pct;
-                    win.size_fixed = None;
+                    if pct == 0 {
+                        next.size_fixed = Some(0);
+                    } else {
+                        next.size_percent = pct;
+                        next.size_fixed = None;
+                    }
                 } else if let Ok(fixed) = tok.parse::<u16>() {
-                    win.size_fixed = Some(fixed);
+                    next.size_fixed = Some(fixed);
                 } else {
                     return Err(format!("invalid --preview-window option '{}'", tok));
                 }
             }
         }
     }
-    Ok(win)
+    *win = next;
+    Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn key_name_parsing_covers_named_ctrl_alt_fn_and_single_chars() {
-        assert_eq!(parse_key_name("enter").unwrap(), KeyCode::Enter);
-        assert_eq!(parse_key_name("alt-enter").unwrap(), KeyCode::AltEnter);
-        assert_eq!(parse_key_name("btab").unwrap(), KeyCode::BackTab);
-        assert_eq!(parse_key_name("shift-tab").unwrap(), KeyCode::BackTab);
-        assert_eq!(parse_key_name("bspace").unwrap(), KeyCode::Backspace);
-        assert_eq!(parse_key_name("bs").unwrap(), KeyCode::Backspace);
-        assert_eq!(parse_key_name("del").unwrap(), KeyCode::Delete);
-        assert_eq!(parse_key_name("space").unwrap(), KeyCode::Char(' '));
-        assert_eq!(parse_key_name("pgup").unwrap(), KeyCode::PageUp);
-        assert_eq!(parse_key_name("page-down").unwrap(), KeyCode::PageDown);
-        assert_eq!(parse_key_name("f1").unwrap(), KeyCode::F(1));
-        assert_eq!(parse_key_name("f12").unwrap(), KeyCode::F(12));
-        assert_eq!(parse_key_name("ctrl-y").unwrap(), KeyCode::CtrlY);
-        assert_eq!(parse_key_name("alt-c").unwrap(), KeyCode::AltChar('c'));
-        assert_eq!(parse_key_name("?").unwrap(), KeyCode::Char('?'));
-        assert_eq!(parse_key_name("A").unwrap(), KeyCode::Char('A'));
-        assert!(parse_key_name("f13").is_err());
-        assert!(parse_key_name("ctrl-unknown").is_err());
-    }
-
-    #[test]
-    fn bind_spec_parses_chained_actions_nested_parens_and_alt_delims() {
-        let rules = parse_bind_spec(
-            "ctrl-y:execute-silent(echo -n {+} | pbcopy)+abort,\
-             enter:become(vim {1} +{2}),\
-             ctrl-r:reload[rg --files $(pwd)]+change-prompt(Files> ),\
-             ctrl-k:preview-up(3)+preview-down,\
-             start:toggle-preview",
-        )
-        .unwrap();
-
-        assert_eq!(rules.len(), 5);
-        assert_eq!(
-            rules[0],
-            KeyBinding {
-                event: BindEvent::Key(KeyCode::CtrlY),
-                actions: vec![
-                    BindAction::ExecuteSilent("echo -n {+} | pbcopy".to_string()),
-                    BindAction::Abort,
-                ],
-            }
-        );
-        assert_eq!(
-            rules[1],
-            KeyBinding {
-                event: BindEvent::Key(KeyCode::Enter),
-                actions: vec![BindAction::Become("vim {1} +{2}".to_string())],
-            }
-        );
-        assert_eq!(
-            rules[2],
-            KeyBinding {
-                event: BindEvent::Key(KeyCode::CtrlR),
-                actions: vec![
-                    BindAction::Reload("rg --files $(pwd)".to_string()),
-                    BindAction::ChangePrompt("Files> ".to_string()),
-                ],
-            }
-        );
-        assert_eq!(
-            rules[3],
-            KeyBinding {
-                event: BindEvent::Key(KeyCode::CtrlK),
-                actions: vec![BindAction::PreviewUp(3), BindAction::PreviewDown(1)],
-            }
-        );
-        assert_eq!(
-            rules[4],
-            KeyBinding {
-                event: BindEvent::Start,
-                actions: vec![BindAction::TogglePreview],
-            }
-        );
-
-        let colon = parse_bind_spec("change:reload:rg --line-number {q} || true").unwrap();
-        assert_eq!(
-            colon,
-            vec![KeyBinding {
-                event: BindEvent::Change,
-                actions: vec![BindAction::Reload("rg --line-number {q} || true".to_string())],
-            }]
-        );
-
-        assert!(parse_bind_spec("ctrl-a:execute(unclosed").is_err());
-        assert!(parse_bind_spec("ctrl-a:unknown-action").is_err());
-        assert!(parse_bind_spec("missing-colon").is_err());
-    }
-
-    #[test]
-    fn height_border_expect_and_preview_window_parsers() {
-        assert_eq!(parse_height_spec("40%").unwrap(), HeightSpec::Percent(40));
-        assert_eq!(
-            parse_height_spec("~40%").unwrap(),
-            HeightSpec::AdaptivePercent(40)
-        );
-        assert_eq!(parse_height_spec("20").unwrap(), HeightSpec::Fixed(20));
-        assert_eq!(
-            parse_height_spec("~20").unwrap(),
-            HeightSpec::AdaptiveFixed(20)
-        );
-        assert_eq!(parse_height_spec("100%").unwrap(), HeightSpec::Percent(100));
-        assert!(parse_height_spec("0%").is_err());
-        assert!(parse_height_spec("101%").is_err());
-        assert!(parse_height_spec("0").is_err());
-
-        assert_eq!(parse_border_style("rounded").unwrap(), BorderStyle::Rounded);
-        assert_eq!(parse_border_style("sharp").unwrap(), BorderStyle::Sharp);
-        assert_eq!(parse_border_style("none").unwrap(), BorderStyle::None);
-        assert!(parse_border_style("dotted").is_err());
-
-        assert_eq!(
-            parse_expect_spec("ctrl-t,alt-enter,f2").unwrap(),
-            vec![KeyCode::CtrlT, KeyCode::AltEnter, KeyCode::F(2)]
-        );
-
-        let win = parse_preview_window("down:60%:hidden:wrap:follow:border-sharp:+12").unwrap();
-        assert_eq!(win.position, PreviewPosition::Down);
-        assert_eq!(win.size_percent, 60);
-        assert_eq!(win.size_fixed, None);
-        assert!(win.hidden);
-        assert!(win.wrap);
-        assert!(win.follow);
-        assert_eq!(win.border, BorderStyle::Sharp);
-        assert_eq!(win.scroll_offset, 12);
-
-        let fixed = parse_preview_window("left:40:noborder").unwrap();
-        assert_eq!(fixed.position, PreviewPosition::Left);
-        assert_eq!(fixed.size_fixed, Some(40));
-        assert_eq!(fixed.border, BorderStyle::None);
-    }
+pub fn parse_preview_window(spec: &str) -> Result<PreviewWindowSpec, String> {
+    let mut win = PreviewWindowSpec::default();
+    parse_preview_window_into(&mut win, spec)?;
+    Ok(win)
 }

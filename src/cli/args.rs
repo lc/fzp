@@ -2,8 +2,8 @@
 
 use super::bind_parse;
 use crate::domain::{
-    BorderStyle, CaseMode, HeightSpec, PreviewSpec, PreviewWindowSpec, ScoreScheme, SearchConfig,
-    TiebreakCriterion, WalkerConfig,
+    BorderStyle, CaseMode, ExpectKey, HeightSpec, PreviewSpec, PreviewWindowSpec, ScoreScheme,
+    SearchConfig, TiebreakCriterion, WalkerConfig,
 };
 use crate::pipeline::{InteractiveConfig, LayoutMode};
 use crate::shell::ShellKind;
@@ -34,8 +34,37 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    parse_args_with_env(std::iter::empty::<&str>(), args)
+}
+
+/// Parses `FZP_DEFAULT_OPTS` / `FZF_DEFAULT_OPTS` tokens followed by CLI argv tokens.
+///
+/// Options in `cli_args` override `env_args`, and `--walker-root` only marks
+/// `explicit_walker_root` when passed on CLI argv so default env options never hijack piped stdin.
+pub fn parse_args_with_env<I1, S1, I2, S2>(env_args: I1, cli_args: I2) -> Result<CliOptions, String>
+where
+    I1: IntoIterator<Item = S1>,
+    S1: AsRef<str>,
+    I2: IntoIterator<Item = S2>,
+    S2: AsRef<str>,
+{
     let mut opts = CliOptions::default();
-    let mut pending_preview_window: Option<PreviewWindowSpec> = None;
+    let mut pending_preview_window = PreviewWindowSpec::default();
+    parse_args_into(&mut opts, &mut pending_preview_window, env_args, true)?;
+    parse_args_into(&mut opts, &mut pending_preview_window, cli_args, false)?;
+    Ok(opts)
+}
+
+fn parse_args_into<I, S>(
+    opts: &mut CliOptions,
+    pending_preview_window: &mut PreviewWindowSpec,
+    args: I,
+    from_env: bool,
+) -> Result<(), String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     let argv: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
     let mut i = 0usize;
 
@@ -70,6 +99,12 @@ where
             "-e" | "--exact" => {
                 opts.search.exact_default = true;
             }
+            "+e" | "--no-exact" => {
+                opts.search.exact_default = false;
+            }
+            "-x" | "--extended" => {
+                opts.search.extended = true;
+            }
             "+x" | "--no-extended" => {
                 opts.search.extended = false;
             }
@@ -84,6 +119,12 @@ where
             }
             "--literal" => {
                 opts.search.literal = true;
+            }
+            "--no-literal" => {
+                opts.search.literal = false;
+            }
+            "--sort" => {
+                opts.search.sort = true;
             }
             "+s" | "--no-sort" => {
                 opts.search.sort = false;
@@ -109,8 +150,14 @@ where
             "--read0" => {
                 opts.search.delimiter = 0;
             }
+            "--no-read0" => {
+                opts.search.delimiter = b'\n';
+            }
             "--print0" => {
                 opts.search.output_delimiter = 0;
+            }
+            "--no-print0" => {
+                opts.search.output_delimiter = b'\n';
             }
             "-d" | "--delimiter" => {
                 i += 1;
@@ -142,11 +189,20 @@ where
             "-m" | "--multi" => {
                 opts.interactive.multi = true;
             }
+            "+m" | "--no-multi" => {
+                opts.interactive.multi = false;
+            }
             "-1" | "--select-1" => {
                 opts.interactive.select_1 = true;
             }
+            "--no-select-1" => {
+                opts.interactive.select_1 = false;
+            }
             "-0" | "--exit-0" => {
                 opts.interactive.exit_0 = true;
+            }
+            "--no-exit-0" => {
+                opts.interactive.exit_0 = false;
             }
             "--reverse" => {
                 opts.interactive.layout = LayoutMode::Reverse;
@@ -188,14 +244,14 @@ where
             "--preview" => {
                 i += 1;
                 let val = argv.get(i).ok_or("--preview requires a command argument")?;
-                apply_preview_command(&mut opts, &pending_preview_window, val);
+                apply_preview_command(opts, pending_preview_window, val);
             }
             "--preview-window" => {
                 i += 1;
                 let val = argv
                     .get(i)
                     .ok_or("--preview-window requires a specification")?;
-                apply_preview_window(&mut opts, &mut pending_preview_window, val)?;
+                apply_preview_window(opts, pending_preview_window, val)?;
             }
             "--bind" => {
                 i += 1;
@@ -207,7 +263,13 @@ where
             "--expect" => {
                 i += 1;
                 let val = argv.get(i).ok_or("--expect requires a key list")?;
-                opts.interactive.expect = bind_parse::parse_expect_spec(val)?;
+                extend_expect(
+                    &mut opts.interactive.expect,
+                    bind_parse::parse_expect_spec(val)?,
+                );
+            }
+            "--no-expect" => {
+                opts.interactive.expect.clear();
             }
             "--prompt" => {
                 i += 1;
@@ -239,20 +301,11 @@ where
             }
             "--walker-root" => {
                 i += 1;
-                let val = argv.get(i).ok_or("--walker-root requires a path")?;
-                if !opts.explicit_walker_root {
-                    opts.walker.roots.clear();
-                    opts.explicit_walker_root = true;
-                }
-                opts.walker.roots.push(val.clone());
-                // fzf allows multiple positional paths after --walker-root until the next flag.
-                while i + 1 < argv.len()
-                    && !argv[i + 1].starts_with('-')
-                    && !argv[i + 1].starts_with('+')
-                {
-                    i += 1;
-                    opts.walker.roots.push(argv[i].clone());
-                }
+                let val = argv
+                    .get(i)
+                    .ok_or("--walker-root requires a path")?
+                    .clone();
+                apply_walker_roots(opts, val, &argv, &mut i, from_env);
             }
             "--walker-skip" => {
                 i += 1;
@@ -299,15 +352,18 @@ where
                 } else if let Some(val) = other.strip_prefix("--border=") {
                     opts.interactive.border = bind_parse::parse_border_style(val)?;
                 } else if let Some(val) = other.strip_prefix("--preview=") {
-                    apply_preview_command(&mut opts, &pending_preview_window, val);
+                    apply_preview_command(opts, pending_preview_window, val);
                 } else if let Some(val) = other.strip_prefix("--preview-window=") {
-                    apply_preview_window(&mut opts, &mut pending_preview_window, val)?;
+                    apply_preview_window(opts, pending_preview_window, val)?;
                 } else if let Some(val) = other.strip_prefix("--bind=") {
                     opts.interactive
                         .bindings
                         .extend(bind_parse::parse_bind_spec(val)?);
                 } else if let Some(val) = other.strip_prefix("--expect=") {
-                    opts.interactive.expect = bind_parse::parse_expect_spec(val)?;
+                    extend_expect(
+                        &mut opts.interactive.expect,
+                        bind_parse::parse_expect_spec(val)?,
+                    );
                 } else if let Some(val) = other.strip_prefix("--scheme=") {
                     opts.search.scheme = parse_scheme(val)?;
                 } else if let Some(val) = other.strip_prefix("--tiebreak=") {
@@ -318,11 +374,7 @@ where
                 } else if let Some(val) = other.strip_prefix("--walker=") {
                     parse_walker_opts(val, &mut opts.walker)?;
                 } else if let Some(val) = other.strip_prefix("--walker-root=") {
-                    if !opts.explicit_walker_root {
-                        opts.walker.roots.clear();
-                        opts.explicit_walker_root = true;
-                    }
-                    opts.walker.roots.push(val.to_string());
+                    apply_walker_roots(opts, val.to_string(), &argv, &mut i, from_env);
                 } else if let Some(val) = other.strip_prefix("--walker-skip=") {
                     opts.walker.skip_dirs = parse_walker_skip(val);
                 } else if let Some(val) = other.strip_prefix("--layout=") {
@@ -342,12 +394,41 @@ where
         i += 1;
     }
 
-    Ok(opts)
+    Ok(())
+}
+
+fn apply_walker_roots(
+    opts: &mut CliOptions,
+    first_root: String,
+    argv: &[String],
+    i: &mut usize,
+    from_env: bool,
+) {
+    opts.walker.roots.clear();
+    if !from_env {
+        opts.explicit_walker_root = true;
+    }
+    opts.walker.roots.push(first_root);
+    // fzf allows multiple positional paths after --walker-root until the next flag.
+    while *i + 1 < argv.len() && !argv[*i + 1].starts_with('-') && !argv[*i + 1].starts_with('+') {
+        *i += 1;
+        opts.walker.roots.push(argv[*i].clone());
+    }
+}
+
+fn extend_expect(target: &mut Vec<ExpectKey>, parsed: Vec<ExpectKey>) {
+    for ek in parsed {
+        if let Some(existing) = target.iter_mut().find(|e| e.key == ek.key) {
+            existing.name = ek.name;
+        } else {
+            target.push(ek);
+        }
+    }
 }
 
 fn apply_preview_command(
     opts: &mut CliOptions,
-    pending_window: &Option<PreviewWindowSpec>,
+    pending_window: &PreviewWindowSpec,
     cmd: &str,
 ) {
     if cmd.is_empty() {
@@ -357,20 +438,19 @@ fn apply_preview_command(
     } else {
         opts.interactive.preview = Some(PreviewSpec {
             command: cmd.to_string(),
-            window: pending_window.clone().unwrap_or_default(),
+            window: pending_window.clone(),
         });
     }
 }
 
 fn apply_preview_window(
     opts: &mut CliOptions,
-    pending_window: &mut Option<PreviewWindowSpec>,
+    pending_window: &mut PreviewWindowSpec,
     val: &str,
 ) -> Result<(), String> {
-    let win = bind_parse::parse_preview_window(val)?;
-    *pending_window = Some(win.clone());
+    bind_parse::parse_preview_window_into(pending_window, val)?;
     if let Some(ref mut spec) = opts.interactive.preview {
-        spec.window = win;
+        spec.window = pending_window.clone();
     }
     Ok(())
 }
@@ -399,9 +479,9 @@ fn parse_positive_usize(flag: &str, val: &str) -> Result<usize, String> {
 }
 
 fn parse_min_height(val: &str) -> Result<u16, String> {
-    // Accept fzf's `N+` form (e.g. `10+`) by using the numeric floor directly.
-    let n: u16 = val
-        .trim_end_matches('+')
+    // Accept fzf's single trailing `+` form (e.g. `10+`) while rejecting repeated `+` suffixes.
+    let digits = val.strip_suffix('+').unwrap_or(val);
+    let n: u16 = digits
         .parse()
         .map_err(|_| format!("invalid --min-height '{}'", val))?;
     if n == 0 {
@@ -456,16 +536,16 @@ fn parse_tiebreaks(val: &str) -> Result<Vec<TiebreakCriterion>, String> {
 }
 
 fn parse_walker_opts(val: &str, walker: &mut WalkerConfig) -> Result<(), String> {
-    walker.include_files = false;
-    walker.include_dirs = false;
-    walker.follow_symlinks = false;
-    walker.include_hidden = false;
+    let mut include_files = false;
+    let mut include_dirs = false;
+    let mut follow_symlinks = false;
+    let mut include_hidden = false;
     for part in val.split(',') {
         match part.trim() {
-            "file" => walker.include_files = true,
-            "dir" => walker.include_dirs = true,
-            "follow" => walker.follow_symlinks = true,
-            "hidden" => walker.include_hidden = true,
+            "file" => include_files = true,
+            "dir" => include_dirs = true,
+            "follow" => follow_symlinks = true,
+            "hidden" => include_hidden = true,
             "" => {}
             other => {
                 return Err(format!(
@@ -475,6 +555,15 @@ fn parse_walker_opts(val: &str, walker: &mut WalkerConfig) -> Result<(), String>
             }
         }
     }
+    if !include_files && !include_dirs {
+        return Err(
+            "invalid --walker: at least one of 'file' or 'dir' must be specified".to_string(),
+        );
+    }
+    walker.include_files = include_files;
+    walker.include_dirs = include_dirs;
+    walker.follow_symlinks = follow_symlinks;
+    walker.include_hidden = include_hidden;
     Ok(())
 }
 
@@ -494,6 +583,8 @@ SEARCH:\n\
     -f, --filter=QUERY       Print matches for QUERY and exit (non-interactive)\n\
     -q, --query=STR          Initial interactive query\n\
     -e, --exact              Enable exact-match by default\n\
+    +e, --no-exact           Disable exact-match by default\n\
+    -x, --extended           Enable extended-search syntax (default)\n\
     +x, --no-extended        Disable extended-search syntax\n\
     -i, --ignore-case        Case-insensitive match\n\
     +i, --no-ignore-case     Case-sensitive match\n\
@@ -502,6 +593,7 @@ SEARCH:\n\
         --scheme=SCHEME      Scoring scheme [default|path|history]\n\
         --tiebreak=CRI[,..]  Tiebreak criteria [length|pathname|begin|end|index]\n\
     +s, --no-sort            Do not sort matches\n\
+        --sort               Sort matches (default)\n\
         --tac                Reverse the order of input\n\
     -d, --delimiter=STR      Field delimiter for --nth / --with-nth\n\
         --nth=N[,..]         Limit search scope to selected fields\n\
@@ -514,6 +606,7 @@ FILESYSTEM WALKER:\n\
         --threads=N          Override matcher thread concurrency\n\n\
 INTERFACE & PREVIEW:\n\
     -m, --multi              Enable multi-select (Tab / Shift-Tab)\n\
+    +m, --no-multi           Disable multi-select\n\
     -1, --select-1           Auto-select if single match\n\
     -0, --exit-0             Exit immediately if no matches\n\
         --height=[~]HEIGHT[%] Display below cursor instead of fullscreen\n\
@@ -544,84 +637,4 @@ I/O & SHELL:\n\
 
 pub fn print_version() {
     println!("fzp {}", VERSION);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::domain::{BindAction, BindEvent, FieldDelimiter, KeyCode, PreviewPosition};
-
-    #[test]
-    fn parse_args_covers_preview_layout_fields_and_bindings() {
-        let opts = parse_args([
-            "--preview-window=down:40%:wrap:follow:border-sharp:+5",
-            "--preview",
-            "bat --color=always {}",
-            "--height=~40%",
-            "--min-height",
-            "12",
-            "--border",
-            "--ansi",
-            "-d:",
-            "--nth=1,3..",
-            "--with-nth=2..",
-            "--bind=ctrl-y:execute-silent(pbcopy)+abort",
-            "--bind",
-            "ctrl-r:reload(find .)",
-            "--expect=ctrl-t,alt-enter",
-            "--tac",
-            "--header",
-            "Line 1\nLine 2",
-            "--header-lines=2",
-            "--print-query",
-        ])
-        .unwrap();
-
-        let prev = opts.interactive.preview.as_ref().unwrap();
-        assert_eq!(prev.command, "bat --color=always {}");
-        assert_eq!(prev.window.position, PreviewPosition::Down);
-        assert_eq!(prev.window.size_percent, 40);
-        assert!(prev.window.wrap);
-        assert!(prev.window.follow);
-        assert_eq!(prev.window.border, BorderStyle::Sharp);
-        assert_eq!(prev.window.scroll_offset, 5);
-
-        assert_eq!(opts.interactive.height, HeightSpec::AdaptivePercent(40));
-        assert_eq!(opts.interactive.min_height, 12);
-        assert_eq!(opts.interactive.border, BorderStyle::Rounded);
-        assert!(opts.search.ansi);
-        assert_eq!(
-            opts.search.field_transform.delimiter,
-            FieldDelimiter::Byte(b':')
-        );
-        assert_eq!(opts.search.field_transform.nth.len(), 2);
-        assert_eq!(opts.search.field_transform.with_nth.len(), 1);
-        assert_eq!(opts.interactive.bindings.len(), 2);
-        assert_eq!(
-            opts.interactive.bindings[0].event,
-            BindEvent::Key(KeyCode::CtrlY)
-        );
-        assert_eq!(
-            opts.interactive.bindings[1].actions,
-            vec![BindAction::Reload("find .".to_string())]
-        );
-        assert_eq!(
-            opts.interactive.expect,
-            vec![KeyCode::CtrlT, KeyCode::AltEnter]
-        );
-        assert!(opts.search.tac);
-        assert_eq!(opts.interactive.header, vec!["Line 1", "Line 2"]);
-        assert_eq!(opts.search.header_lines, 2);
-        assert!(opts.search.print_query);
-
-        let border_sharp = parse_args(["--border", "sharp"]).unwrap();
-        assert_eq!(border_sharp.interactive.border, BorderStyle::Sharp);
-
-        let shell_zsh = parse_args(["--zsh"]).unwrap();
-        assert_eq!(shell_zsh.shell, Some(ShellKind::Zsh));
-        let shell_bash = parse_args(["--bash"]).unwrap();
-        assert_eq!(shell_bash.shell, Some(ShellKind::Bash));
-        let shell_fish = parse_args(["--fish"]).unwrap();
-        assert_eq!(shell_fish.shell, Some(ShellKind::Fish));
-    }
 }

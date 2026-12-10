@@ -1,36 +1,41 @@
 //! Interactive terminal UI controller and event loop.
 //!
-//! Splits responsibilities across three modules:
-//! - `mod`: session lifecycle, event loop, adaptive inline geometry, frame rendering
-//! - `actions`: `--bind` event dispatch, key navigation, selection, preview/subprocess actions
+//! Splits responsibilities across five modules:
+//! - `mod`: controller entrypoints, lazy TTY open, RAII teardown, event loop, frame rendering
+//! - `state`: session state, configuration context, adaptive inline height, one-shot auto-exit
+//! - `actions`: `--bind` event dispatch, default key handling, selection, and subprocess actions
+//! - `preview_sync`: preview placeholder dependency analysis, async synchronization, and monotonic scrolling
 //! - `query`: static/streaming ingestion, query editing, incremental refinement, lazy ranking, formatting
 
 mod actions;
+mod preview_sync;
 mod query;
+mod state;
+#[cfg(test)]
+mod tests;
 
-use std::collections::BTreeSet;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
-use crate::domain::{
-    BindAction, BindEvent, ItemSpan, PreviewPosition, QueryPlan, ScoredItem, SearchConfig,
-    TiebreakCriterion, WalkedBatch,
-};
+use crate::domain::{BindAction, BindEvent, SearchConfig, WalkedBatch};
 pub use crate::domain::{InteractiveConfig, LayoutMode};
 use crate::ingest::CorpusArena;
 use crate::ports::{
-    ActionExecutor, CorpusStore, MatcherScratch, PlanEvaluator, PreviewRunner, QueryCompiler,
-    ResultRanker, ScreenMode, TermEvent, TermSize, TerminalBackend,
+    ActionExecutor, PlanEvaluator, PreviewRunner, QueryCompiler, ResultRanker, TermEvent,
+    TermSize, TerminalBackend,
 };
-use crate::text::placeholder::ExpandedCommand;
 
-use super::render::{compute_list_rows, compute_preview_rows, render_frame, PreviewView, RenderView};
+use super::render::{render_frame, PreviewView, RenderView};
 
 use actions::find_binding;
 use query::{
     clamp_viewport, collect_accepted_items, drain_stream_batches, ensure_ranked_at,
-    ensure_viewport_ranked, format_accepted_item, index_static_corpus, recompute_matches,
+    ensure_viewport_ranked, index_static_corpus, pre_drain_for_auto_exit, recompute_matches,
+};
+use state::{
+    compute_frame_geometry, resolve_screen_mode, try_auto_exit, update_adaptive_height,
+    FrameGeometry, FrameScratch, InitialInput, SessionCtx, SessionState,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +111,7 @@ impl InteractiveController {
             cancel: Arc::new(AtomicBool::new(false)),
         };
         let ctx = SessionCtx::new(search_cfg, ui_cfg);
-        self.run_loop(backend, input, &ctx)
+        self.run_with_backend(backend, input, &ctx)
     }
 
     /// Run an interactive session while streaming batches from a background source.
@@ -118,31 +123,57 @@ impl InteractiveController {
         search_cfg: &SearchConfig,
         ui_cfg: &InteractiveConfig,
     ) -> io::Result<InteractiveOutcome> {
-        let input = InitialInput {
-            arena: CorpusArena::empty(),
-            all_spans: Vec::new(),
-            header_lines: Vec::new(),
-            rx: Some(rx),
-            stream_done: false,
-            cancel,
-        };
+        let input = InitialInput::streaming(rx, cancel);
         let ctx = SessionCtx::new(search_cfg, ui_cfg);
-        self.run_loop(backend, input, &ctx)
+        self.run_with_backend(backend, input, &ctx)
     }
 
-    fn run_loop(
+    /// Run a streaming interactive session, opening the terminal backend lazily only after
+    /// one-shot `-1`/`-0` auto-exit checks do not settle the session.
+    pub fn run_streaming_lazy<F>(
         &mut self,
-        backend: &mut dyn TerminalBackend,
+        open_backend: F,
+        rx: mpsc::Receiver<WalkedBatch>,
+        cancel: Arc<AtomicBool>,
+        search_cfg: &SearchConfig,
+        ui_cfg: &InteractiveConfig,
+    ) -> io::Result<InteractiveOutcome>
+    where
+        F: FnOnce() -> io::Result<Box<dyn TerminalBackend>>,
+    {
+        let input = InitialInput::streaming(rx, cancel);
+        let ctx = SessionCtx::new(search_cfg, ui_cfg);
+        let mut state = self.prepare_state(input, TermSize { cols: 80, rows: 24 }, &ctx);
+        if let Some(outcome) = try_auto_exit(&state, &ctx) {
+            self.cleanup_without_raw_mode(state);
+            return Ok(outcome);
+        }
+        state.auto_exit_armed = false;
+
+        let mut backend = match open_backend() {
+            Ok(b) => b,
+            Err(err) => {
+                self.cleanup_without_raw_mode(state);
+                return Err(err);
+            }
+        };
+        state.term_size = backend.size();
+        self.run_interactive_session(&mut *backend, state, &ctx)
+    }
+
+    fn prepare_state(
+        &mut self,
         input: InitialInput,
+        term_size: TermSize,
         ctx: &SessionCtx<'_>,
-    ) -> io::Result<InteractiveOutcome> {
+    ) -> SessionState {
         self.last_query.clear();
         self.last_expect_key = None;
 
         let initial_plan = self
             .compiler
             .compile(&ctx.ui_cfg.initial_query, ctx.search_cfg);
-        let mut state = SessionState::new(input, initial_plan, backend.size(), ctx.ui_cfg);
+        let mut state = SessionState::new(input, initial_plan, term_size, ctx.ui_cfg);
 
         recompute_matches(
             &mut state,
@@ -151,33 +182,69 @@ impl InteractiveController {
             ctx,
             &mut self.refinement_cache_hits,
         );
-
-        // Honor -0 / -1 before entering raw mode when all input is loaded and no `start` hook runs.
-        if state.stream_done && find_binding(ctx.ui_cfg, &BindEvent::Start).is_none() {
-            if let Some(outcome) = try_auto_exit(&state, ctx) {
-                self.last_query = state.query;
-                return Ok(outcome);
-            }
+        if state.auto_exit_armed && !state.stream_done {
+            pre_drain_for_auto_exit(&mut state, ctx, self.evaluator.as_ref());
         }
+        state
+    }
 
-        backend.set_screen_mode(resolve_screen_mode(state.term_size.rows, ctx.ui_cfg));
-        backend.enter_raw_mode()?;
-        state.term_size = backend.size();
-
-        let mut scratch = FrameScratch::new();
-        let outcome = if let Some(out) = self.run_startup_hooks(&mut state, backend, ctx)? {
-            out
-        } else {
-            self.run_event_loop(&mut state, backend, ctx, &mut scratch)?
-        };
-
+    fn cleanup_without_raw_mode(&mut self, state: SessionState) {
         self.last_query = state.query;
         state.cancel.store(true, Ordering::Relaxed);
         if let Some(ref mut runner) = self.preview_runner {
             runner.cancel();
         }
-        let _ = backend.leave_raw_mode();
-        Ok(outcome)
+        if let Some(ref exec) = self.action_executor {
+            exec.cancel_reloads();
+        }
+    }
+
+    fn run_with_backend(
+        &mut self,
+        backend: &mut dyn TerminalBackend,
+        input: InitialInput,
+        ctx: &SessionCtx<'_>,
+    ) -> io::Result<InteractiveOutcome> {
+        let mut state = self.prepare_state(input, backend.size(), ctx);
+        if let Some(outcome) = try_auto_exit(&state, ctx) {
+            self.cleanup_without_raw_mode(state);
+            return Ok(outcome);
+        }
+        state.auto_exit_armed = false;
+        self.run_interactive_session(backend, state, ctx)
+    }
+
+    fn run_interactive_session(
+        &mut self,
+        backend: &mut dyn TerminalBackend,
+        state: SessionState,
+        ctx: &SessionCtx<'_>,
+    ) -> io::Result<InteractiveOutcome> {
+        let mut guard = SessionGuard {
+            controller: self,
+            backend,
+            state,
+            raw_mode_entered: false,
+        };
+
+        guard
+            .backend
+            .set_screen_mode(resolve_screen_mode(guard.state.term_size.rows, ctx.ui_cfg));
+        guard.backend.enter_raw_mode()?;
+        guard.raw_mode_entered = true;
+        guard.state.term_size = guard.backend.size();
+
+        let mut scratch = FrameScratch::new();
+        if let Some(out) =
+            guard
+                .controller
+                .run_startup_hooks(&mut guard.state, guard.backend, ctx)?
+        {
+            return Ok(out);
+        }
+        guard
+            .controller
+            .run_event_loop(&mut guard.state, guard.backend, ctx, &mut scratch)
     }
 
     fn run_startup_hooks(
@@ -212,10 +279,6 @@ impl InteractiveController {
                 }
             }
 
-            if let Some(out) = try_auto_exit(state, ctx) {
-                return Ok(out);
-            }
-
             update_adaptive_height(state, backend, ctx.ui_cfg)?;
 
             let geom = compute_frame_geometry(state, backend, ctx.ui_cfg);
@@ -227,10 +290,16 @@ impl InteractiveController {
                 return Ok(out);
             }
 
+            // Recompute adaptive height and geometry in case reactive hooks toggled preview,
+            // ran a foreground command, or modified the match list.
+            update_adaptive_height(state, backend, ctx.ui_cfg)?;
+            let geom = compute_frame_geometry(state, backend, ctx.ui_cfg);
             clamp_viewport(state, geom.list_rows);
-            let cur = state.cursor_pos;
-            ensure_ranked_at(state, cur, self.ranker.as_ref(), ctx);
-            self.sync_preview(state, ctx, geom.effective_rows);
+            ensure_viewport_ranked(state, geom.list_rows, self.ranker.as_ref(), ctx);
+            if !state.matches.is_empty() {
+                ensure_ranked_at(state, state.cursor_pos, self.ranker.as_ref(), ctx);
+            }
+            self.sync_preview(state, ctx, geom.preview_rows);
             self.render_if_dirty(state, backend, ctx, geom, scratch)?;
 
             let poll_ms = if !state.stream_done || state.preview_running {
@@ -242,7 +311,7 @@ impl InteractiveController {
                 continue;
             };
 
-            if let Some(out) = self.handle_term_event(event, state, backend, ctx, geom.list_rows)? {
+            if let Some(out) = self.handle_term_event(event, state, backend, ctx, geom)? {
                 return Ok(out);
             }
         }
@@ -304,17 +373,21 @@ impl InteractiveController {
         state: &mut SessionState,
         backend: &mut dyn TerminalBackend,
         ctx: &SessionCtx<'_>,
-        list_rows: usize,
+        geom: FrameGeometry,
     ) -> io::Result<Option<InteractiveOutcome>> {
         match event {
             TermEvent::Resize(sz) => {
                 state.term_size = sz;
+                state.last_adaptive_rows = 0;
                 state.dirty = true;
                 Ok(None)
             }
             TermEvent::Key(key) => {
-                if ctx.ui_cfg.expect.contains(&key) {
-                    self.last_expect_key = Some(key.fzf_name());
+                if let Some(name) = ctx.ui_cfg.expect_match(key) {
+                    self.last_expect_key = Some(name.to_string());
+                    if !state.has_accepted_items(ctx.ui_cfg) {
+                        return Ok(Some(InteractiveOutcome::NoMatch));
+                    }
                     let items = collect_accepted_items(state, ctx, self.ranker.as_ref());
                     return Ok(Some(InteractiveOutcome::Selected(items)));
                 }
@@ -325,292 +398,33 @@ impl InteractiveController {
                     return self.execute_action_chain(&actions, state, backend, ctx, 0);
                 }
 
-                self.handle_default_key(key, state, backend, ctx, list_rows)
+                self.handle_default_key(key, state, backend, ctx, geom)
             }
         }
     }
 }
 
-struct SessionCtx<'a> {
-    search_cfg: &'a SearchConfig,
-    ui_cfg: &'a InteractiveConfig,
-    tiebreaks: Vec<TiebreakCriterion>,
-    needs_pathname: bool,
-    trim_begin: bool,
-    threads: usize,
+/// RAII cleanup guard ensuring terminal raw mode, background stream cancellation,
+/// preview workers, and reload subprocesses are torn down on every exit path.
+struct SessionGuard<'a> {
+    controller: &'a mut InteractiveController,
+    backend: &'a mut dyn TerminalBackend,
+    state: SessionState,
+    raw_mode_entered: bool,
 }
 
-impl<'a> SessionCtx<'a> {
-    fn new(search_cfg: &'a SearchConfig, ui_cfg: &'a InteractiveConfig) -> Self {
-        let tiebreaks = search_cfg.effective_tiebreaks(ui_cfg.explicit_tiebreak);
-        let needs_pathname = tiebreaks.contains(&TiebreakCriterion::Pathname);
-        let trim_begin = tiebreaks.contains(&TiebreakCriterion::Begin)
-            || tiebreaks.contains(&TiebreakCriterion::End);
-        let threads = search_cfg.resolve_matcher_threads();
-        Self {
-            search_cfg,
-            ui_cfg,
-            tiebreaks,
-            needs_pathname,
-            trim_begin,
-            threads,
+impl Drop for SessionGuard<'_> {
+    fn drop(&mut self) {
+        self.controller.last_query = std::mem::take(&mut self.state.query);
+        self.state.cancel.store(true, Ordering::Relaxed);
+        if let Some(ref mut runner) = self.controller.preview_runner {
+            runner.cancel();
         }
-    }
-}
-
-struct InitialInput {
-    arena: CorpusArena,
-    all_spans: Vec<ItemSpan>,
-    header_lines: Vec<Vec<u8>>,
-    rx: Option<mpsc::Receiver<WalkedBatch>>,
-    stream_done: bool,
-    cancel: Arc<AtomicBool>,
-}
-
-#[derive(Clone, Copy)]
-struct FrameGeometry {
-    effective_rows: u16,
-    origin_row: u16,
-    list_rows: usize,
-}
-
-struct FrameScratch {
-    frame_buf: Vec<u8>,
-    trace_scratch: MatcherScratch,
-}
-
-impl FrameScratch {
-    fn new() -> Self {
-        Self {
-            frame_buf: Vec::with_capacity(16 * 1024),
-            trace_scratch: MatcherScratch::with_capacity(256),
+        if let Some(ref exec) = self.controller.action_executor {
+            exec.cancel_reloads();
         }
-    }
-}
-
-struct SessionState {
-    arena: CorpusArena,
-    all_spans: Vec<ItemSpan>,
-    header_lines: Vec<Vec<u8>>,
-    next_seq: u32,
-    rx: Option<mpsc::Receiver<WalkedBatch>>,
-    stream_done: bool,
-    cancel: Arc<AtomicBool>,
-    prompt: String,
-    query: String,
-    cursor_byte: usize,
-    current_plan: QueryPlan,
-    matches: Vec<ScoredItem>,
-    ranked_prefix: usize,
-    cursor_pos: usize,
-    scroll_offset: usize,
-    selected_set: BTreeSet<u32>,
-    selected_order: Vec<u32>,
-    indexed_up_to: usize,
-    prev_plan: Option<QueryPlan>,
-    prev_match_spans: Vec<ItemSpan>,
-    preview_hidden: bool,
-    preview_gen: u64,
-    last_preview_key: Option<(Option<u32>, String)>,
-    preview_lines: Vec<Vec<u8>>,
-    preview_scroll: usize,
-    preview_running: bool,
-    active_preview_cmd: Option<ExpandedCommand>,
-    active_reload_cmd: Option<ExpandedCommand>,
-    term_size: TermSize,
-    last_adaptive_rows: u16,
-    last_focus_index: Option<u32>,
-    last_match_count: Option<usize>,
-    dirty: bool,
-    need_result_events: bool,
-}
-
-impl SessionState {
-    fn new(
-        input: InitialInput,
-        initial_plan: QueryPlan,
-        term_size: TermSize,
-        ui_cfg: &InteractiveConfig,
-    ) -> Self {
-        let initial_query = ui_cfg.initial_query.clone();
-        let preview_hidden = ui_cfg
-            .preview
-            .as_ref()
-            .map(|p| p.window.hidden)
-            .unwrap_or(true);
-        let initial_preview_scroll = ui_cfg
-            .preview
-            .as_ref()
-            .map(|p| p.window.scroll_offset)
-            .unwrap_or(0);
-
-        Self {
-            next_seq: input.all_spans.len() as u32,
-            arena: input.arena,
-            all_spans: input.all_spans,
-            header_lines: input.header_lines,
-            rx: input.rx,
-            stream_done: input.stream_done,
-            cancel: input.cancel,
-            prompt: ui_cfg.prompt.clone(),
-            cursor_byte: initial_query.len(),
-            query: initial_query,
-            current_plan: initial_plan,
-            matches: Vec::new(),
-            ranked_prefix: 0,
-            cursor_pos: 0,
-            scroll_offset: 0,
-            selected_set: BTreeSet::new(),
-            selected_order: Vec::new(),
-            indexed_up_to: 0,
-            prev_plan: None,
-            prev_match_spans: Vec::new(),
-            preview_hidden,
-            preview_gen: 0,
-            last_preview_key: None,
-            preview_lines: Vec::new(),
-            preview_scroll: initial_preview_scroll,
-            preview_running: false,
-            active_preview_cmd: None,
-            active_reload_cmd: None,
-            term_size,
-            last_adaptive_rows: 0,
-            last_focus_index: None,
-            last_match_count: None,
-            dirty: true,
-            need_result_events: true,
+        if self.raw_mode_entered && !self.state.raw_mode_left {
+            let _ = self.backend.leave_raw_mode();
         }
-    }
-
-    fn reset_for_reload(
-        &mut self,
-        new_cancel: Arc<AtomicBool>,
-        new_rx: mpsc::Receiver<WalkedBatch>,
-        expanded: ExpandedCommand,
-    ) {
-        self.cancel = new_cancel;
-        self.rx = Some(new_rx);
-        self.arena = CorpusArena::empty();
-        self.all_spans.clear();
-        self.header_lines.clear();
-        self.next_seq = 0;
-        self.matches.clear();
-        self.ranked_prefix = 0;
-        self.cursor_pos = 0;
-        self.scroll_offset = 0;
-        self.selected_set.clear();
-        self.selected_order.clear();
-        self.indexed_up_to = 0;
-        self.prev_plan = None;
-        self.prev_match_spans.clear();
-        self.stream_done = false;
-        self.last_preview_key = None;
-        self.last_focus_index = None;
-        self.last_match_count = None;
-        self.active_reload_cmd = Some(expanded);
-        self.dirty = true;
-        self.need_result_events = true;
-    }
-}
-
-fn resolve_screen_mode(term_rows: u16, ui_cfg: &InteractiveConfig) -> ScreenMode {
-    match ui_cfg.height.resolve_max_rows(term_rows, ui_cfg.min_height) {
-        None => ScreenMode::Alternate,
-        Some(max_rows) => {
-            let chrome_min = ((ui_cfg.border.has_top() as u16)
-                + (ui_cfg.border.has_bottom() as u16)
-                + 2)
-            .min(max_rows)
-            .max(1);
-            ScreenMode::Inline {
-                max_rows,
-                min_rows: if ui_cfg.height.is_adaptive() {
-                    chrome_min
-                } else {
-                    ui_cfg.min_height.min(max_rows)
-                },
-                adaptive: ui_cfg.height.is_adaptive(),
-            }
-        }
-    }
-}
-
-fn try_auto_exit(state: &SessionState, ctx: &SessionCtx<'_>) -> Option<InteractiveOutcome> {
-    if !state.stream_done {
-        return None;
-    }
-    if ctx.ui_cfg.exit_0 && state.matches.is_empty() {
-        return Some(InteractiveOutcome::NoMatch);
-    }
-    if ctx.ui_cfg.select_1 && state.matches.len() == 1 {
-        let bytes = format_accepted_item(
-            state.arena.get_bytes(state.matches[0].span()),
-            ctx.search_cfg.ansi,
-        );
-        return Some(InteractiveOutcome::Selected(vec![bytes]));
-    }
-    None
-}
-
-fn update_adaptive_height(
-    state: &mut SessionState,
-    backend: &mut dyn TerminalBackend,
-    ui_cfg: &InteractiveConfig,
-) -> io::Result<()> {
-    if !ui_cfg.height.is_adaptive() {
-        return Ok(());
-    }
-    let Some(max_rows) = ui_cfg
-        .height
-        .resolve_max_rows(state.term_size.rows, ui_cfg.min_height)
-    else {
-        return Ok(());
-    };
-
-    let border_rows =
-        (ui_cfg.border.has_top() as usize) + (ui_cfg.border.has_bottom() as usize);
-    let total_headers = ui_cfg.header.len() + state.header_lines.len();
-    let preview_extra = match ui_cfg.preview.as_ref() {
-        Some(spec) if !state.preview_hidden => match spec.window.position {
-            PreviewPosition::Up | PreviewPosition::Down => {
-                let pv_border = (spec.window.border.has_top() as usize)
-                    + (spec.window.border.has_bottom() as usize);
-                compute_preview_rows(state.term_size, max_rows, ui_cfg, state.preview_hidden)
-                    + pv_border
-            }
-            PreviewPosition::Left | PreviewPosition::Right => 0,
-        },
-        _ => 0,
-    };
-    let needed = border_rows + 2 + total_headers + state.matches.len() + preview_extra;
-    let chrome_min = (border_rows + 2).min(max_rows as usize).max(1);
-    let target = needed.clamp(chrome_min, max_rows as usize).max(1) as u16;
-    if target != state.last_adaptive_rows {
-        backend.set_adaptive_rows(target)?;
-        state.last_adaptive_rows = target;
-        state.dirty = true;
-    }
-    Ok(())
-}
-
-fn compute_frame_geometry(
-    state: &SessionState,
-    backend: &dyn TerminalBackend,
-    ui_cfg: &InteractiveConfig,
-) -> FrameGeometry {
-    let effective_rows = backend.effective_rows();
-    let origin_row = backend.inline_origin_row();
-    let list_rows = compute_list_rows(
-        state.term_size,
-        effective_rows,
-        ui_cfg,
-        state.header_lines.len(),
-        state.preview_hidden,
-    )
-    .max(1);
-    FrameGeometry {
-        effective_rows,
-        origin_row,
-        list_rows,
     }
 }

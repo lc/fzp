@@ -1,18 +1,12 @@
-//! Preview pane rendering with soft line wrapping, SGR state carry-over, and scroll indicator.
+//! Preview pane rendering with display-width-aware soft wrapping, parsed SGR state
+//! carry-over, and scroll indicator formatting.
 
 use crate::text::ansi::{
-    next_utf8_unit, scan_escape_seq, strip_ansi_into, update_active_sgr,
-    write_ansi_highlighted_line,
+    next_utf8_unit, rendered_char_width, scan_escape_seq, write_ansi_highlighted_line, SgrState,
 };
 
 use super::layout::Rect;
-use super::{count_visible_chars, move_to, push_spaces, PreviewView};
-
-struct WrappedChunk<'a> {
-    sgr: &'a [u8],
-    bytes: &'a [u8],
-    cols: usize,
-}
+use super::{move_to, push_spaces, PreviewView};
 
 /// Formats the border scroll indicator (`" cur/total "` or `" ... "` while running).
 pub(super) fn scroll_indicator(pv: &PreviewView<'_>) -> Option<String> {
@@ -31,7 +25,6 @@ pub(super) fn render_preview_pane(
     rect: Rect,
     pv: &PreviewView<'_>,
     no_color: bool,
-    strip_scratch: &mut Vec<u8>,
 ) {
     if rect.w == 0 || rect.h == 0 {
         return;
@@ -41,9 +34,7 @@ pub(super) fn render_preview_pane(
         for r in 0..rect.h {
             move_to(buf, rect.y + r, rect.x);
             if let Some(line) = pv.lines.get(pv.scroll.saturating_add(r)) {
-                write_ansi_highlighted_line(buf, line, &[], rect.w, no_color, false);
-                let stripped = strip_ansi_into(line, strip_scratch);
-                let written = count_visible_chars(stripped, rect.w);
+                let written = write_ansi_highlighted_line(buf, line, &[], rect.w, no_color, false);
                 if !no_color {
                     buf.extend_from_slice(b"\x1b[0m");
                 }
@@ -57,13 +48,11 @@ pub(super) fn render_preview_pane(
 
     let mut row = 0usize;
     let mut line_idx = pv.scroll;
-    let mut chunk_sgr: Vec<u8> = Vec::new();
-    let mut carried_sgr: Vec<u8> = Vec::new();
 
     while row < rect.h && line_idx < pv.lines.len() {
         let line = pv.lines[line_idx].as_slice();
-        chunk_sgr.clear();
-        carried_sgr.clear();
+        let mut chunk_sgr = SgrState::default();
+        let mut carried_sgr = SgrState::default();
         let mut pos = 0usize;
         let mut chunk_start = 0usize;
         let mut chunk_cols = 0usize;
@@ -75,37 +64,50 @@ pub(super) fn render_preview_pane(
                 let seq = &line[pos..pos + consumed];
                 pos += consumed;
                 if !no_color && is_sgr {
-                    update_active_sgr(&mut carried_sgr, seq);
+                    carried_sgr.apply_seq(seq);
                 }
                 continue;
             }
 
-            if chunk_cols == rect.w {
-                emit_wrapped_chunk(
-                    buf,
-                    rect,
-                    row,
-                    WrappedChunk {
-                        sgr: &chunk_sgr,
-                        bytes: &line[chunk_start..pos],
-                        cols: chunk_cols,
-                    },
-                    no_color,
-                );
-                row += 1;
-                emitted_any = true;
-                chunk_sgr.clear();
-                chunk_sgr.extend_from_slice(&carried_sgr);
-                chunk_start = pos;
-                chunk_cols = 0;
-                if row >= rect.h {
-                    break;
+            let (step, ch_opt) = next_utf8_unit(&line[pos..]);
+            let w = match ch_opt {
+                Some(ch) => rendered_char_width(ch),
+                None => 1,
+            };
+
+            if w > 0 && chunk_cols + w > rect.w {
+                if chunk_cols > 0 {
+                    emit_wrapped_chunk(
+                        buf,
+                        rect,
+                        row,
+                        chunk_sgr,
+                        &line[chunk_start..pos],
+                        no_color,
+                    );
+                    row += 1;
+                    emitted_any = true;
+                    chunk_sgr = carried_sgr;
+                    chunk_start = pos;
+                    chunk_cols = 0;
+                    if row >= rect.h {
+                        break;
+                    }
+                }
+                if w > rect.w {
+                    // Single glyph wider than the pane: emit a blank row and advance so wrapping terminates.
+                    emit_wrapped_chunk(buf, rect, row, chunk_sgr, &[], no_color);
+                    row += 1;
+                    emitted_any = true;
+                    pos += step;
+                    chunk_sgr = carried_sgr;
+                    chunk_start = pos;
+                    continue;
                 }
             }
 
-            let (step, _) = next_utf8_unit(&line[pos..]);
             pos += step;
-            chunk_cols += 1;
+            chunk_cols += w;
         }
 
         if row < rect.h && (!emitted_any || chunk_start < line.len()) {
@@ -113,11 +115,8 @@ pub(super) fn render_preview_pane(
                 buf,
                 rect,
                 row,
-                WrappedChunk {
-                    sgr: &chunk_sgr,
-                    bytes: &line[chunk_start..pos],
-                    cols: chunk_cols,
-                },
+                chunk_sgr,
+                &line[chunk_start..pos],
                 no_color,
             );
             row += 1;
@@ -137,16 +136,17 @@ fn emit_wrapped_chunk(
     buf: &mut Vec<u8>,
     rect: Rect,
     row: usize,
-    chunk: WrappedChunk<'_>,
+    sgr: SgrState,
+    bytes: &[u8],
     no_color: bool,
 ) {
     move_to(buf, rect.y + row, rect.x);
-    if !no_color && !chunk.sgr.is_empty() {
-        buf.extend_from_slice(chunk.sgr);
+    if !no_color {
+        sgr.write_sgr(buf);
     }
-    write_ansi_highlighted_line(buf, chunk.bytes, &[], rect.w, no_color, false);
+    let written = write_ansi_highlighted_line(buf, bytes, &[], rect.w, no_color, false);
     if !no_color {
         buf.extend_from_slice(b"\x1b[0m");
     }
-    push_spaces(buf, rect.w.saturating_sub(chunk.cols));
+    push_spaces(buf, rect.w.saturating_sub(written));
 }

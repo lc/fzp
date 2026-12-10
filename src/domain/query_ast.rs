@@ -5,6 +5,8 @@ pub enum TermKind {
     Fuzzy,
     /// Exact contiguous substring match (`'term` or `-e`).
     Exact,
+    /// Exact contiguous word-boundary match (`'term'`).
+    ExactBoundary,
     /// Exact prefix match (`^term`).
     Prefix,
     /// Exact suffix match (`term$`).

@@ -3,7 +3,17 @@ use std::fmt;
 use std::ops::Deref;
 use std::ptr::NonNull;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    )
+))]
 mod sys {
     use std::ffi::{c_int, c_void};
     use std::io;
@@ -191,7 +201,17 @@ impl ReadOnlyMmap {
     /// Returns `None` if `fd` is not a regular file (not `S_ISREG`), has size 0 or `> u32::MAX`,
     /// the OS is unsupported, or `mmap` fails.
     pub fn from_raw_fd(fd: i32) -> Option<Self> {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "aarch64",
+                    target_arch = "riscv64"
+                )
+            )
+        ))]
         {
             use std::ffi::c_int;
             let len = sys::fstat_regular_size(fd as c_int)?;
@@ -236,7 +256,17 @@ impl ReadOnlyMmap {
             let ptr = NonNull::new(raw as *mut u8)?;
             Some(Self { ptr, len })
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "aarch64",
+                    target_arch = "riscv64"
+                )
+            )
+        )))]
         {
             let _ = fd;
             None
@@ -270,11 +300,31 @@ impl ReadOnlyMmap {
 
 /// Returns `true` iff `fd` is seekable and its current file offset is 0.
 pub(crate) fn fd_is_at_start(fd: i32) -> bool {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        )
+    ))]
     {
         sys::is_fd_at_offset_zero(fd as std::ffi::c_int)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        )
+    )))]
     {
         let _ = fd;
         false
@@ -307,7 +357,17 @@ impl fmt::Debug for ReadOnlyMmap {
 
 impl Drop for ReadOnlyMmap {
     fn drop(&mut self) {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "aarch64",
+                    target_arch = "riscv64"
+                )
+            )
+        ))]
         // SAFETY: `self.ptr` and `self.len` were returned by `mmap` in `from_raw_fd`, remain
         // uniquely owned by `self`, and are unmapped exactly once here during `Drop`.
         unsafe {

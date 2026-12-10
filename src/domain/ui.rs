@@ -14,6 +14,7 @@ pub enum KeyCode {
     AltEnter,
     Esc,
     Backspace,
+    AltBackspace,
     Delete,
     Tab,
     BackTab,
@@ -68,6 +69,7 @@ impl KeyCode {
             KeyCode::AltEnter => "alt-enter".to_string(),
             KeyCode::Esc => "esc".to_string(),
             KeyCode::Backspace => "bspace".to_string(),
+            KeyCode::AltBackspace => "alt-bspace".to_string(),
             KeyCode::Delete => "del".to_string(),
             KeyCode::Tab => "tab".to_string(),
             KeyCode::BackTab => "btab".to_string(),
@@ -168,10 +170,32 @@ pub enum ScreenMode {
     #[default]
     Alternate,
     Inline {
-        max_rows: u16,
+        height: HeightSpec,
+        min_height: u16,
         min_rows: u16,
-        adaptive: bool,
     },
+}
+
+impl ScreenMode {
+    /// Resolves the maximum row allocation for the current terminal height.
+    #[inline]
+    pub fn resolved_max_rows(self, term_rows: u16) -> u16 {
+        let cap = term_rows.max(1);
+        match self {
+            ScreenMode::Alternate => cap,
+            ScreenMode::Inline {
+                height, min_height, ..
+            } => height.resolve_max_rows(cap, min_height).unwrap_or(cap),
+        }
+    }
+
+    #[inline]
+    pub fn is_adaptive(self) -> bool {
+        match self {
+            ScreenMode::Alternate => false,
+            ScreenMode::Inline { height, .. } => height.is_adaptive(),
+        }
+    }
 }
 
 /// Box-drawing border style (`--border` and preview window borders).
@@ -304,6 +328,7 @@ pub enum BindEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BindAction {
     Abort,
+    Cancel,
     Accept,
     AcceptNonEmpty,
     Up,
@@ -345,6 +370,29 @@ pub struct KeyBinding {
     pub actions: Vec<BindAction>,
 }
 
+/// Expected key entry retaining the user-supplied spelling for `--expect` output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectKey {
+    pub key: KeyCode,
+    pub name: String,
+}
+
+impl ExpectKey {
+    pub fn new(key: KeyCode, name: impl Into<String>) -> Self {
+        Self {
+            key,
+            name: name.into(),
+        }
+    }
+
+    pub fn canonical(key: KeyCode) -> Self {
+        Self {
+            key,
+            name: key.fzf_name(),
+        }
+    }
+}
+
 /// Interactive TUI configuration shared across CLI, renderer, and controller.
 #[derive(Debug, Clone)]
 pub struct InteractiveConfig {
@@ -362,7 +410,17 @@ pub struct InteractiveConfig {
     pub header: Vec<String>,
     pub preview: Option<PreviewSpec>,
     pub bindings: Vec<KeyBinding>,
-    pub expect: Vec<KeyCode>,
+    pub expect: Vec<ExpectKey>,
+}
+
+impl InteractiveConfig {
+    /// Returns the user-supplied key name if `key` is registered via `--expect`.
+    pub fn expect_match(&self, key: KeyCode) -> Option<&str> {
+        self.expect
+            .iter()
+            .find(|e| e.key == key)
+            .map(|e| e.name.as_str())
+    }
 }
 
 impl Default for InteractiveConfig {

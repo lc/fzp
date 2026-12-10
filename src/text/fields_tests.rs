@@ -50,7 +50,30 @@ fn parse_delimiter_variants_and_errors() {
         parse_delimiter("[a-c]").unwrap(),
         FieldDelimiter::CharClass(vec![b'a', b'b', b'c'])
     );
-    assert!(parse_delimiter("[]").is_err());
+    assert_eq!(
+        parse_delimiter("[]").unwrap(),
+        FieldDelimiter::Literal(b"[]".to_vec())
+    );
+    assert_eq!(
+        parse_delimiter("[^]").unwrap(),
+        FieldDelimiter::Literal(b"[^]".to_vec())
+    );
+    assert_eq!(
+        parse_delimiter("[a][b]").unwrap(),
+        FieldDelimiter::Literal(b"[a][b]".to_vec())
+    );
+    assert_eq!(
+        parse_delimiter(r":\t").unwrap(),
+        FieldDelimiter::Literal(b":\t".to_vec())
+    );
+    assert_eq!(
+        parse_delimiter(r"\t:").unwrap(),
+        FieldDelimiter::Literal(b"\t:".to_vec())
+    );
+    assert_eq!(
+        parse_delimiter("[]a]").unwrap(),
+        FieldDelimiter::CharClass(vec![b']', b'a'])
+    );
     assert!(parse_delimiter("[z-a]").is_err());
     assert!(parse_delimiter(r"[a-\s]").is_err());
     assert_eq!(
@@ -308,6 +331,7 @@ fn eval_and_trace_plan_on_nth_fzf_parity_edge_cases() {
     )
     .expect("alpha gamma should match --nth=1,3");
     assert_eq!(m_both.begin, 0);
+    assert_eq!(m_both.min_end, 5);
     assert_eq!(m_both.end, 16);
 
     let tr_both = trace_plan_on_nth(
@@ -571,4 +595,78 @@ fn eval_and_trace_plan_on_nth_fzf_parity_edge_cases() {
     let id = FieldTransform::default();
     nth_ranges_into(b"hello", &id, &mut tokens, &mut ranges);
     assert_eq!(ranges, vec![(0, 5)]);
+}
+
+#[test]
+fn delimiter_negated_class_multi_bracket_tab_unescape_and_vtab() {
+    let mut tokens = Vec::new();
+
+    // Negated class `[^0-9]` splits `a1b` on non-digits (`a` and `b`), isolating field 2 = `1`.
+    let neg_digits = parse_delimiter("[^0-9]").unwrap();
+    tokenize_into(b"a1b", &neg_digits, &mut tokens);
+    assert_eq!(
+        tokens,
+        vec![
+            TokenSpan {
+                start: 0,
+                end: 1,
+                content_end: 0
+            },
+            TokenSpan {
+                start: 1,
+                end: 3,
+                content_end: 2
+            },
+            TokenSpan {
+                start: 3,
+                end: 3,
+                content_end: 3
+            },
+        ]
+    );
+    assert_eq!(&b"a1b"[tokens[1].start..tokens[1].content_end], b"1");
+
+    // Negated class `[^0-9]` splits on whole UTF-8 runes rather than per-byte.
+    let utf8_line = "漢1b".as_bytes();
+    tokenize_into(utf8_line, &neg_digits, &mut tokens);
+    assert_eq!(tokens.len(), 3);
+    assert_eq!(&utf8_line[tokens[1].start..tokens[1].content_end], b"1");
+
+    // Negated class with literal leading `]` (`[^]a]`) excludes `]` and `a`.
+    let neg_bracket = parse_delimiter("[^]a]").unwrap();
+    tokenize_into(b"x]ay", &neg_bracket, &mut tokens);
+    assert_eq!(tokens.len(), 3);
+    assert_eq!(&b"x]ay"[tokens[1].start..tokens[1].content_end], b"]a");
+
+    // `[a][b]` falls back to literal `[a][b]` rather than misparsing interior `]` as a class.
+    let multi_bracket = parse_delimiter("[a][b]").unwrap();
+    tokenize_into(b"x]y", &multi_bracket, &mut tokens);
+    assert_eq!(
+        tokens,
+        vec![TokenSpan {
+            start: 0,
+            end: 3,
+            content_end: 3
+        }]
+    );
+
+    // `:\t` unescapes `\t` across the entire literal delimiter.
+    let colon_tab = parse_delimiter(r":\t").unwrap();
+    tokenize_into(b"a:\tb", &colon_tab, &mut tokens);
+    assert_eq!(tokens.len(), 2);
+    assert_eq!(&b"a:\tb"[tokens[0].start..tokens[0].content_end], b"a");
+    assert_eq!(&b"a:\tb"[tokens[1].start..tokens[1].content_end], b"b");
+
+    // `[]` falls back to literal `[]` delimiter.
+    let empty_brackets = parse_delimiter("[]").unwrap();
+    tokenize_into(b"a[]b", &empty_brackets, &mut tokens);
+    assert_eq!(tokens.len(), 2);
+    assert_eq!(&b"a[]b"[tokens[0].start..tokens[0].content_end], b"a");
+    assert_eq!(&b"a[]b"[tokens[1].start..tokens[1].content_end], b"b");
+
+    // `FieldDelimiter::Whitespace` treats 0x0B vertical tab as whitespace, matching `[\s]`.
+    tokenize_into(b"a\x0bb", &FieldDelimiter::Whitespace, &mut tokens);
+    assert_eq!(tokens.len(), 2);
+    assert_eq!(&b"a\x0bb"[tokens[0].start..tokens[0].content_end], b"a");
+    assert_eq!(&b"a\x0bb"[tokens[1].start..tokens[1].content_end], b"b");
 }

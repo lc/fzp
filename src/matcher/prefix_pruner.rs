@@ -5,8 +5,10 @@
 //! concatenation, never rejecting a matching path.
 
 use crate::domain::{QueryPlan, Term, TermKind};
+use crate::matcher::exact::has_ascii_word_boundaries;
 use crate::matcher::simd;
 use crate::ports::{PrefixDecision, PrefixPruner, PrefixState};
+use crate::text::is_fzf_ascii_whitespace;
 
 #[derive(Debug, Clone)]
 enum TrackedRuleKind {
@@ -25,6 +27,9 @@ enum TrackedRuleKind {
     NegFuzzy,
     /// Negated ASCII exact substring: if matched anywhere in prefix, prunes entire subtree.
     NegExact,
+    /// Negated ASCII word-boundary exact match: prunes only when a pure-ASCII boundary match
+    /// has both delimiters settled strictly inside the prefix (or inside a pure-ASCII filename).
+    NegExactBoundary,
     /// Negated ASCII prefix: if prefix starts with `pat`, prunes entire subtree.
     NegPrefix,
     /// Negated ASCII suffix WITHOUT `/`: never prunes subtree, rejects matching filenames.
@@ -36,6 +41,7 @@ struct TrackedRule {
     kind: TrackedRuleKind,
     pattern: Vec<u8>, // raw_pattern if case_sensitive else lower_pattern
     case_sensitive: bool,
+    has_slash: bool,
     starts_with_ws: bool,
     ends_with_ws: bool,
 }
@@ -81,16 +87,16 @@ impl AutomatonPrefixPruner {
             term.lower_pattern.clone()
         };
         let has_slash = pattern.contains(&b'/');
-        let starts_with_ws = pattern[0].is_ascii_whitespace();
-        let ends_with_ws = pattern[pattern.len() - 1].is_ascii_whitespace();
+        let starts_with_ws = is_fzf_ascii_whitespace(pattern[0]);
+        let ends_with_ws = is_fzf_ascii_whitespace(pattern[pattern.len() - 1]);
 
         let kind = match (term.inverse, term.kind) {
             (false, TermKind::Fuzzy) => TrackedRuleKind::PosFuzzy,
-            (false, TermKind::Exact) => {
+            (false, TermKind::Exact | TermKind::ExactBoundary) => {
                 if !has_slash {
                     TrackedRuleKind::PosExactNoSlash
                 } else {
-                    // Sound over-approximation: every exact match is also a fuzzy subsequence.
+                    // Sound over-approximation: every exact or boundary match is a subsequence.
                     TrackedRuleKind::PosFuzzy
                 }
             }
@@ -106,6 +112,7 @@ impl AutomatonPrefixPruner {
             }
             (true, TermKind::Fuzzy) => TrackedRuleKind::NegFuzzy,
             (true, TermKind::Exact) => TrackedRuleKind::NegExact,
+            (true, TermKind::ExactBoundary) => TrackedRuleKind::NegExactBoundary,
             (true, TermKind::Prefix) => TrackedRuleKind::NegPrefix,
             (true, TermKind::Suffix) => {
                 if !has_slash {
@@ -122,6 +129,7 @@ impl AutomatonPrefixPruner {
             kind,
             pattern,
             case_sensitive: term.case_sensitive,
+            has_slash,
             starts_with_ws,
             ends_with_ws,
         })
@@ -136,7 +144,7 @@ impl AutomatonPrefixPruner {
 #[inline]
 fn trim_ascii_start(bytes: &[u8]) -> &[u8] {
     let mut i = 0;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+    while i < bytes.len() && is_fzf_ascii_whitespace(bytes[i]) {
         i += 1;
     }
     &bytes[i..]
@@ -145,10 +153,54 @@ fn trim_ascii_start(bytes: &[u8]) -> &[u8] {
 #[inline]
 fn trim_ascii_end(bytes: &[u8]) -> &[u8] {
     let mut end = bytes.len();
-    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+    while end > 0 && is_fzf_ascii_whitespace(bytes[end - 1]) {
         end -= 1;
     }
     &bytes[..end]
+}
+
+/// Returns `true` iff pure-ASCII `haystack` contains a word-boundary match for `pat` whose
+/// right-boundary delimiter byte lies strictly inside `haystack` (`end < haystack.len()`),
+/// so appending any descendant path cannot invalidate either boundary.
+#[inline]
+fn contains_settled_boundary_match(haystack: &[u8], pat: &[u8], cs: bool) -> bool {
+    let m = pat.len();
+    if m == 0 || m >= haystack.len() {
+        return false;
+    }
+    let mut pos = 0usize;
+    while pos + m < haystack.len() {
+        let Some(off) = simd::find_subslice(&haystack[pos..haystack.len() - 1], pat, cs) else {
+            return false;
+        };
+        let idx = pos + off;
+        let left_ok = idx == 0 || !haystack[idx - 1].is_ascii_alphanumeric();
+        let right_ok = !haystack[idx + m].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
+/// Returns `true` iff pure-ASCII leaf `name` (preceded by BOS or `/`, followed by EOS or `/`)
+/// contains a complete word-boundary match for `pat`.
+#[inline]
+fn contains_leaf_boundary_match(name: &[u8], pat: &[u8], cs: bool) -> bool {
+    let m = pat.len();
+    let mut pos = 0usize;
+    while pos + m <= name.len() {
+        let Some(off) = simd::find_subslice(&name[pos..], pat, cs) else {
+            return false;
+        };
+        let idx = pos + off;
+        if has_ascii_word_boundaries(name, idx, idx + m) {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
 }
 
 impl PrefixPruner for AutomatonPrefixPruner {
@@ -226,6 +278,13 @@ impl PrefixPruner for AutomatonPrefixPruner {
                 }
                 TrackedRuleKind::NegExact => {
                     if simd::find_subslice(root_prefix, pat, cs).is_some() {
+                        return PrefixDecision::PruneSubtree;
+                    }
+                }
+                TrackedRuleKind::NegExactBoundary => {
+                    // Only safe on pure-ASCII prefix: a multi-byte UTF-8 letter adjacent to `pat`
+                    // has raw bytes `>= 0x80` that are non-alnum in ASCII but word chars in Unicode.
+                    if ascii_ok && contains_settled_boundary_match(root_prefix, pat, cs) {
                         return PrefixDecision::PruneSubtree;
                     }
                 }
@@ -341,6 +400,12 @@ impl PrefixPruner for AutomatonPrefixPruner {
                 TrackedRuleKind::NegExact => {
                     // Check `full_prefix_with_slash` so patterns containing `/` across dir boundaries also prune.
                     if simd::find_subslice(full_prefix_with_slash, pat, cs).is_some() {
+                        return PrefixDecision::PruneSubtree;
+                    }
+                }
+                TrackedRuleKind::NegExactBoundary => {
+                    if ascii_ok && contains_settled_boundary_match(full_prefix_with_slash, pat, cs)
+                    {
                         return PrefixDecision::PruneSubtree;
                     }
                 }
@@ -485,6 +550,14 @@ impl AutomatonPrefixPruner {
                         return false;
                     }
                 }
+                TrackedRuleKind::NegExactBoundary => {
+                    if pos_ascii_ok
+                        && !rule.has_slash
+                        && contains_leaf_boundary_match(name, pat, cs)
+                    {
+                        return false;
+                    }
+                }
                 TrackedRuleKind::NegPrefix => {
                     if pos_ascii_ok && dir_state.prefix_len == 0 {
                         let eff = if rule.starts_with_ws {
@@ -521,157 +594,5 @@ impl AutomatonPrefixPruner {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::domain::{ScoreScheme, SearchConfig};
-    use crate::matcher::query::FzfQueryCompiler;
-    use crate::matcher::smith_waterman::FzfV2Evaluator;
-    use crate::ports::{MatcherScratch, PlanEvaluator, QueryCompiler};
-
-    fn verify_soundness(query: &str, paths: &[&str]) {
-        let cfg = SearchConfig::default();
-        let plan = FzfQueryCompiler.compile(query, &cfg);
-        let pruner = AutomatonPrefixPruner::new(&plan);
-        let mut scratch = MatcherScratch::with_capacity(256);
-
-        for &path in paths {
-            let full_match = FzfV2Evaluator
-                .eval_plan(&plan, path.as_bytes(), ScoreScheme::Path, &mut scratch)
-                .is_some();
-
-            // Simulate walking directory components then testing filename
-            let parts: Vec<&str> = path.split('/').collect();
-            let mut state = match pruner.init_root(b"") {
-                PrefixDecision::Continue(s) => s,
-                PrefixDecision::PruneSubtree => {
-                    assert!(
-                        !full_match,
-                        "FALSE NEGATIVE at init_root for query={query:?} path={path:?}"
-                    );
-                    continue;
-                }
-            };
-
-            let mut pruned = false;
-            let mut prefix_buf = Vec::new();
-            for &dir in &parts[..parts.len() - 1] {
-                prefix_buf.extend_from_slice(dir.as_bytes());
-                prefix_buf.push(b'/');
-                match pruner.advance_dir(&state, dir.as_bytes(), &prefix_buf) {
-                    PrefixDecision::Continue(next_state) => state = next_state,
-                    PrefixDecision::PruneSubtree => {
-                        pruned = true;
-                        break;
-                    }
-                }
-            }
-
-            if pruned {
-                assert!(
-                    !full_match,
-                    "FALSE NEGATIVE: subtree pruned for matching query={query:?} path={path:?}"
-                );
-            } else {
-                let filename = parts[parts.len() - 1].as_bytes();
-                let allowed = pruner.may_match_file(&state, filename);
-                if full_match {
-                    assert!(
-                        allowed,
-                        "FALSE NEGATIVE: may_match_file rejected matching query={query:?} path={path:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn exhaustive_zero_false_negatives_across_all_query_kinds() {
-        let paths = [
-            "src/matcher/smith_waterman.rs",
-            "src/matcher/simd.rs",
-            "src/ranker/bucket.rs",
-            "tests/integration_test.rs",
-            "docs/café/résumé.md",
-            "café/smith.rs",
-            "foo/bar/baz.txt",
-            "  leading_space/file.rs",
-            "dir/trailing_space.rs  ",
-            "Cargo.toml",
-            "target/release/fzp",
-            "a/b/c/d/e/file.go",
-        ];
-
-        let queries = [
-            "",
-            "swrs",
-            "matcher",
-            "'smith",
-            "'matcher/smith",
-            "^src/",
-            "^src/matcher",
-            "^Cargo.toml$",
-            ".rs$",
-            "matcher/simd.rs$",
-            "!target",
-            "!'test",
-            "!^docs/",
-            "!.toml$",
-            "!^Cargo.toml$",
-            "cafe",
-            "resume",
-            "^leading_space",
-            "trailing_space.rs$",
-            "src .rs$ !target",
-            "bucket | simd",
-        ];
-
-        for q in queries {
-            verify_soundness(q, &paths);
-        }
-    }
-
-    #[test]
-    fn prunes_subtrees_for_prefix_equal_and_negated_terms() {
-        let cfg = SearchConfig::default();
-
-        // `^src/` prunes `target/` immediately.
-        let p_pre = FzfQueryCompiler.compile("^src/", &cfg);
-        let pruner = AutomatonPrefixPruner::new(&p_pre);
-        let root = match pruner.init_root(b"") {
-            PrefixDecision::Continue(s) => s,
-            PrefixDecision::PruneSubtree => panic!("root should not prune"),
-        };
-        assert!(matches!(
-            pruner.advance_dir(&root, b"target", b"target/"),
-            PrefixDecision::PruneSubtree
-        ));
-        assert!(matches!(
-            pruner.advance_dir(&root, b"src", b"src/"),
-            PrefixDecision::Continue(_)
-        ));
-
-        // `!target` prunes `target/` immediately.
-        let p_neg = FzfQueryCompiler.compile("!target", &cfg);
-        let pruner_neg = AutomatonPrefixPruner::new(&p_neg);
-        let root_neg = match pruner_neg.init_root(b"") {
-            PrefixDecision::Continue(s) => s,
-            PrefixDecision::PruneSubtree => panic!(),
-        };
-        assert!(matches!(
-            pruner_neg.advance_dir(&root_neg, b"target", b"target/"),
-            PrefixDecision::PruneSubtree
-        ));
-
-        // `!.rs$` must never prune a directory named `foo.rs/` (descendants may end in `.txt`).
-        let p_negsuf = FzfQueryCompiler.compile("!.rs$", &cfg);
-        let pruner_negsuf = AutomatonPrefixPruner::new(&p_negsuf);
-        let root_ns = match pruner_negsuf.init_root(b"") {
-            PrefixDecision::Continue(s) => s,
-            PrefixDecision::PruneSubtree => panic!(),
-        };
-        assert!(matches!(
-            pruner_negsuf.advance_dir(&root_ns, b"foo.rs", b"foo.rs/"),
-            PrefixDecision::Continue(_)
-        ));
-    }
-}
+#[path = "prefix_pruner_tests.rs"]
+mod tests;

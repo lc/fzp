@@ -14,7 +14,9 @@ struct ChildEntry {
     name_start: u32,
     name_len: u32,
     state: PrefixState,
-    /// `Some((dev, ino))` iff this child is a followed symlink pointing to a directory.
+    /// True when this child is a followed symlink (must be opened via `open_dir` without `O_NOFOLLOW`).
+    is_symlink: bool,
+    /// `Some((dev, ino))` when a non-zero target identity is available for cycle detection.
     symlink_id: Option<(u64, u64)>,
 }
 
@@ -27,6 +29,55 @@ struct WalkEnv<'a> {
     fd_budget: usize,
     num_workers: usize,
     coord: Option<&'a WorkStealCoord>,
+}
+
+impl WalkEnv<'_> {
+    #[inline]
+    fn is_stopped(&self) -> bool {
+        is_cancelled(self.cancel) || self.coord.is_some_and(WorkStealCoord::is_aborted)
+    }
+
+    #[inline]
+    fn is_aborted(&self) -> bool {
+        self.coord.is_some_and(WorkStealCoord::is_aborted)
+    }
+}
+
+/// Ensures an open directory handle is closed on every exit path, including panic unwind.
+struct OpenDirGuard<'a> {
+    reader: &'a dyn OsDirReader,
+    fd: Option<DirHandle>,
+}
+
+impl<'a> OpenDirGuard<'a> {
+    #[inline]
+    fn new(reader: &'a dyn OsDirReader, fd: DirHandle) -> Self {
+        Self {
+            reader,
+            fd: Some(fd),
+        }
+    }
+
+    #[inline]
+    fn get(&self) -> Option<DirHandle> {
+        self.fd
+    }
+
+    #[inline]
+    fn close_now(&mut self) -> bool {
+        if let Some(h) = self.fd.take() {
+            self.reader.close_dir(h);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for OpenDirGuard<'_> {
+    fn drop(&mut self) {
+        self.close_now();
+    }
 }
 
 struct WorkerScratch<'a> {
@@ -50,39 +101,56 @@ impl<'a> WorkerScratch<'a> {
 }
 
 /// Normalizes a configured root path into `(emit_prefix, should_emit_root_dir)` matching `fzf`:
+/// cleans redundant `/` and `.` segments while preserving leading `/` and `..` components.
 /// - `"."`, `"./"`, `"./."`, `""` -> `(b"", false)` (opens `"."`)
-/// - `"/"`, `"///"` -> `(b"/", true)` (opens `"/"`)
-/// - `"./sub"`, `"sub"`, `"sub/"` -> `(b"sub/", true)` (opens `"sub"`)
-/// - `"/abs/path/"` -> `(b"/abs/path/", true)` (opens `"/abs/path"`)
+/// - `"/"`, `"///"`, `"/./"` -> `(b"/", true)` (opens `"/"`)
+/// - `"./sub"`, `"sub"`, `"sub/"`, `".//sub/./"` -> `(b"sub/", true)` (opens `"sub"`)
+/// - `"/abs//path/./"` -> `(b"/abs/path/", true)` (opens `"/abs/path"`)
 pub(super) fn normalize_root(raw: &str) -> (Vec<u8>, bool) {
     let bytes = raw.as_bytes();
     if bytes.is_empty() {
         return (Vec::new(), false);
     }
-    if bytes.iter().all(|&b| b == b'/') {
-        return (vec![b'/'], true);
+
+    let is_abs = bytes[0] == b'/';
+    let mut cleaned = Vec::with_capacity(bytes.len() + 1);
+    if is_abs {
+        cleaned.push(b'/');
     }
 
-    let mut trimmed = bytes;
-    while trimmed.len() > 1 && trimmed.last() == Some(&b'/') {
-        trimmed = &trimmed[..trimmed.len() - 1];
-    }
-
-    while trimmed.starts_with(b"./") && trimmed.len() > 2 {
-        trimmed = &trimmed[2..];
-        while trimmed.starts_with(b"/") && trimmed.len() > 1 {
-            trimmed = &trimmed[1..];
+    for part in bytes.split(|&b| b == b'/') {
+        if part.is_empty() || part == b"." {
+            continue;
         }
+        cleaned.extend_from_slice(part);
+        cleaned.push(b'/');
     }
 
-    if trimmed == b"." || trimmed == b"./" {
+    if cleaned.is_empty() {
         return (Vec::new(), false);
     }
+    (cleaned, true)
+}
 
-    let mut prefix = Vec::with_capacity(trimmed.len() + 1);
-    prefix.extend_from_slice(trimmed);
-    prefix.push(b'/');
-    (prefix, true)
+#[inline]
+fn split_parent_and_name(path: &[u8]) -> (&[u8], &[u8]) {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(slash) => (&path[..=slash], &path[slash + 1..]),
+        None => (b"", path),
+    }
+}
+
+#[inline]
+fn is_root_regular_file(
+    reader: &dyn OsDirReader,
+    open_path: &[u8],
+    config: &WalkerConfig,
+) -> bool {
+    let Some(info) = reader.stat_entry(None, open_path, config.follow_symlinks) else {
+        return false;
+    };
+    info.kind == DirEntryKind::File
+        || (!config.follow_symlinks && info.kind == DirEntryKind::Symlink)
 }
 
 #[inline]
@@ -113,7 +181,7 @@ fn ensure_ancestors_statted(
                 let dir_path = &prefix[..slash_pos];
                 if let Some(info) = reader.stat_entry(None, dir_path, true) {
                     let id = (info.dev, info.ino);
-                    if !ancestors.contains(&id) {
+                    if id != (0, 0) && !ancestors.contains(&id) {
                         ancestors.push(id);
                     }
                 }
@@ -134,6 +202,7 @@ fn try_enqueue_dir_child(
     dir_state: &PrefixState,
     pruner: &dyn PrefixPruner,
     pruner_active: bool,
+    is_symlink: bool,
     symlink_id: Option<(u64, u64)>,
     child_names: &mut Vec<u8>,
     children: &mut Vec<ChildEntry>,
@@ -159,20 +228,41 @@ fn try_enqueue_dir_child(
             name_start,
             name_len: name.len() as u32,
             state: child_state,
+            is_symlink,
             symlink_id,
         });
     }
 }
 
 fn process_work_item(env: &WalkEnv<'_>, ws: &mut WorkerScratch<'_>, item: WorkItem) {
-    if is_cancelled(env.cancel) {
+    if env.is_stopped() {
         return;
     }
 
     let open_path = prefix_to_open_path(&item.prefix);
     let Some(fd) = env.reader.open_dir(open_path) else {
+        // Handle `--walker-root=<regular_file>` when `open_dir` fails with ENOTDIR.
+        if item.is_root
+            && env.config.include_files
+            && is_root_regular_file(env.reader, open_path, env.config)
+        {
+            let allowed = if env.pruner_active {
+                let (parent, name) = split_parent_and_name(open_path);
+                match env.pruner.init_root(parent) {
+                    PrefixDecision::Continue(st) => env.pruner.may_match_file(&st, name),
+                    PrefixDecision::PruneSubtree => false,
+                }
+            } else {
+                true
+            };
+            if allowed {
+                ws.emitter.push_one(open_path);
+            }
+        }
         return;
     };
+
+    let open_fd = OpenDirGuard::new(env.reader, fd);
 
     ws.prefix.clear();
     ws.prefix.extend_from_slice(&item.prefix);
@@ -184,7 +274,7 @@ fn process_work_item(env: &WalkEnv<'_>, ws: &mut WorkerScratch<'_>, item: WorkIt
         if env.config.follow_symlinks {
             if let Some(info) = env.reader.stat_open_dir(fd) {
                 let id = (info.dev, info.ino);
-                if !ws.ancestors.contains(&id) {
+                if id != (0, 0) && !ws.ancestors.contains(&id) {
                     ws.ancestors.push(id);
                 }
             }
@@ -198,25 +288,24 @@ fn process_work_item(env: &WalkEnv<'_>, ws: &mut WorkerScratch<'_>, item: WorkIt
         }
     }
 
-    dfs_dir(env, ws, fd, &item.state, 1, item.depth);
+    dfs_dir(env, ws, open_fd, &item.state, 1, item.depth);
 }
 
-/// FD-budgeted, tail-call-closing DFS over an already-open directory `fd`.
-/// Takes ownership of `fd` and closes it on every return path.
+/// FD-budgeted, tail-call-closing DFS over an already-open directory `open_fd`.
+/// Takes ownership of `open_fd` and closes it on every exit path, including unwind.
 fn dfs_dir(
     env: &WalkEnv<'_>,
     ws: &mut WorkerScratch<'_>,
-    fd: DirHandle,
+    mut open_fd: OpenDirGuard<'_>,
     dir_state: &PrefixState,
     mut open_fds: usize,
     depth: usize,
 ) {
-    let mut open_fd = Some(fd);
+    let Some(fd) = open_fd.get() else {
+        return;
+    };
 
-    if is_cancelled(env.cancel) {
-        if let Some(pfd) = open_fd.take() {
-            env.reader.close_dir(pfd);
-        }
+    if env.is_stopped() {
         return;
     }
 
@@ -239,10 +328,9 @@ fn dfs_dir(
         let pruner = env.pruner;
         let pruner_active = env.pruner_active;
         let reader = env.reader;
-        let cancel = env.cancel;
 
         loop {
-            if is_cancelled(cancel) {
+            if env.is_stopped() {
                 break;
             }
 
@@ -283,6 +371,7 @@ fn dfs_dir(
                             dir_state,
                             pruner,
                             pruner_active,
+                            false,
                             None,
                             &mut child_names,
                             &mut children,
@@ -314,18 +403,21 @@ fn dfs_dir(
                                 }
 
                                 let target_id = (info.dev, info.ino);
-                                if ancestors.contains(&target_id) {
-                                    return;
-                                }
-                                if *statted_prefix_len < prefix.len() {
-                                    ensure_ancestors_statted(
-                                        reader,
-                                        prefix,
-                                        ancestors,
-                                        statted_prefix_len,
-                                    );
-                                    if ancestors.contains(&target_id) {
+                                let valid_id = (target_id != (0, 0)).then_some(target_id);
+                                if let Some(id) = valid_id {
+                                    if ancestors.contains(&id) {
                                         return;
+                                    }
+                                    if *statted_prefix_len < prefix.len() {
+                                        ensure_ancestors_statted(
+                                            reader,
+                                            prefix,
+                                            ancestors,
+                                            statted_prefix_len,
+                                        );
+                                        if ancestors.contains(&id) {
+                                            return;
+                                        }
                                     }
                                 }
 
@@ -335,7 +427,8 @@ fn dfs_dir(
                                     dir_state,
                                     pruner,
                                     pruner_active,
-                                    Some(target_id),
+                                    true,
+                                    valid_id,
                                     &mut child_names,
                                     &mut children,
                                 );
@@ -363,10 +456,7 @@ fn dfs_dir(
         }
     }
 
-    if children.is_empty() || is_cancelled(env.cancel) {
-        if let Some(pfd) = open_fd.take() {
-            env.reader.close_dir(pfd);
-        }
+    if children.is_empty() || env.is_stopped() {
         return;
     }
 
@@ -419,7 +509,7 @@ fn dfs_dir(
     let saved_statted_len = ws.statted_prefix_len;
 
     for (i, child) in children.iter().enumerate().skip(local_start) {
-        if is_cancelled(env.cancel) {
+        if env.is_stopped() {
             break;
         }
 
@@ -435,33 +525,28 @@ fn dfs_dir(
             ws.statted_prefix_len = ws.prefix.len();
         }
 
-        let maybe_child = if child.symlink_id.is_some() {
+        let maybe_child = if child.is_symlink {
             // Symlink-to-dir must be opened via `open_dir` (omits O_NOFOLLOW).
-            if is_last || open_fds >= env.fd_budget {
-                if let Some(pfd) = open_fd.take() {
-                    env.reader.close_dir(pfd);
-                    open_fds -= 1;
-                }
+            if (is_last || open_fds >= env.fd_budget) && open_fd.close_now() {
+                open_fds -= 1;
             }
             env.reader
                 .open_dir(prefix_to_open_path(&ws.prefix))
                 .map(|cfd| (cfd, open_fds + 1))
-        } else if let Some(pfd) = open_fd {
+        } else if let Some(pfd) = open_fd.get() {
             if open_fds < env.fd_budget {
                 // Fast path: `openat` relative to parent FD within FD depth budget.
                 let res = env.reader.open_child_dir(pfd, child_name);
-                if is_last {
+                if is_last && open_fd.close_now() {
                     // Tail-call FD close: release parent FD before recursing into last child.
-                    env.reader.close_dir(pfd);
-                    open_fd = None;
                     open_fds -= 1;
                 }
                 res.map(|cfd| (cfd, open_fds + 1))
             } else {
                 // Hit FD depth budget: close parent FD first, then re-open via full path.
-                env.reader.close_dir(pfd);
-                open_fd = None;
-                open_fds -= 1;
+                if open_fd.close_now() {
+                    open_fds -= 1;
+                }
                 env.reader
                     .open_dir(prefix_to_open_path(&ws.prefix))
                     .map(|cfd| (cfd, open_fds + 1))
@@ -474,7 +559,14 @@ fn dfs_dir(
         };
 
         if let Some((child_fd, child_open_fds)) = maybe_child {
-            dfs_dir(env, ws, child_fd, &child.state, child_open_fds, depth + 1);
+            dfs_dir(
+                env,
+                ws,
+                OpenDirGuard::new(env.reader, child_fd),
+                &child.state,
+                child_open_fds,
+                depth + 1,
+            );
         }
 
         ws.prefix.truncate(saved_prefix_len);
@@ -482,9 +574,7 @@ fn dfs_dir(
         ws.statted_prefix_len = saved_statted_len;
     }
 
-    if let Some(pfd) = open_fd.take() {
-        env.reader.close_dir(pfd);
-    }
+    open_fd.close_now();
 }
 
 /// FD-budgeted parallel directory walker with prefix pruning.
@@ -514,7 +604,22 @@ impl ParallelWalker {
             let (emit_prefix, emit_root_dir) = normalize_root(raw_root);
             let root_state = if pruner_active {
                 match pruner.init_root(&emit_prefix) {
-                    PrefixDecision::PruneSubtree => continue,
+                    PrefixDecision::PruneSubtree => {
+                        // A regular-file root lacks a trailing `/` and must be checked against
+                        // its parent prefix + filename inside `process_work_item`.
+                        if config.include_files
+                            && emit_root_dir
+                            && is_root_regular_file(
+                                self.reader.as_ref(),
+                                prefix_to_open_path(&emit_prefix),
+                                config,
+                            )
+                        {
+                            PrefixState::empty()
+                        } else {
+                            continue;
+                        }
+                    }
                     PrefixDecision::Continue(st) => st,
                 }
             } else {
@@ -614,7 +719,9 @@ impl ParallelWalker {
             let mut ws =
                 WorkerScratch::new(read_buf_size, BatchEmitter::for_collect(&mut completed));
             run_worker_loop(env, &mut ws, direct);
-            ws.emitter.flush();
+            if !env.is_aborted() {
+                ws.emitter.flush();
+            }
             completed
         });
 
@@ -646,7 +753,9 @@ impl ParallelWalker {
                 BatchEmitter::for_stream(batch_size, on_batch_ref),
             );
             run_worker_loop(env, &mut ws, direct);
-            ws.emitter.flush();
+            if !env.is_aborted() {
+                ws.emitter.flush();
+            }
         });
     }
 }
@@ -654,12 +763,13 @@ impl ParallelWalker {
 fn run_worker_loop(env: &WalkEnv<'_>, ws: &mut WorkerScratch<'_>, direct: Vec<WorkItem>) {
     if let Some(coord) = env.coord {
         while let Some(item) = coord.pop_or_wait(env.cancel) {
+            let guard = coord.work_guard();
             process_work_item(env, ws, item);
-            coord.finish_one();
+            guard.finish();
         }
     } else {
         for item in direct {
-            if is_cancelled(env.cancel) {
+            if env.is_stopped() {
                 break;
             }
             process_work_item(env, ws, item);

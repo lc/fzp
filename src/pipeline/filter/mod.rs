@@ -1,4 +1,6 @@
 mod filesystem;
+#[cfg(test)]
+mod filter_tests;
 mod passthrough;
 
 use std::io::{self, Read};
@@ -10,10 +12,10 @@ use crate::domain::{
 };
 use crate::ingest::CorpusArena;
 use crate::matcher::simd::trimmed_char_len_ascii_hint;
-use crate::matcher::smith_waterman::compute_pathname_len;
 use crate::ports::{
     CorpusStore, PlanEvaluator, PrefixPruner, QueryCompiler, ResultRanker, ResultSink,
 };
+use crate::text::pathname_base_start_runes;
 
 use super::emit::{emit_ranked_slices, emit_scored_results};
 use super::pipe_stream;
@@ -161,7 +163,7 @@ impl FilterPipeline {
                         offset: off,
                         item_len: line.len() as u32,
                         sort_len: trimmed_char_len_ascii_hint(line, is_ascii),
-                        pathname_key: compute_pathname_key(line, tm.begin),
+                        pathname_key: compute_pathname_key(line, is_ascii, tm.begin),
                         item_index: off,
                     },
                     |chunks| self.ranker.rank_chunks_scored24_path(chunks, true),
@@ -405,9 +407,8 @@ fn is_pathname_length_tiebreak(tiebreaks: &[TiebreakCriterion]) -> bool {
 }
 
 #[inline]
-fn compute_pathname_key(bytes: &[u8], match_begin: u32) -> u32 {
-    let base_len = compute_pathname_len(bytes);
-    let base_start = (bytes.len() as u32).saturating_sub(base_len);
+fn compute_pathname_key(bytes: &[u8], is_ascii: bool, match_begin: u32) -> u32 {
+    let base_start = pathname_base_start_runes(bytes, is_ascii);
     if match_begin >= base_start {
         match_begin - base_start
     } else {

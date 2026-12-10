@@ -1,14 +1,18 @@
-//! Unicode UTF-8 lossy decoding, normalization, and `fzf` V2 fuzzy/exact/anchored matching
-//! for non-ASCII lines or non-ASCII patterns.
+//! Unicode UTF-8 lossy decoding, asymmetric normalization, and `fzf` V2 fuzzy/exact/anchored
+//! matching for non-ASCII lines or non-ASCII patterns.
+//!
+//! `TermMatch::{begin, end}` are returned in Unicode scalar (rune) indices while
+//! `out_positions` collects UTF-8 byte offsets for TUI match highlighting.
 
 use crate::domain::{ScoreScheme, Term, TermKind, TermMatch};
-use crate::matcher::unicode::{char_class_unicode, normalize_char_for_match};
+use crate::matcher::unicode::{char_class_unicode, normalize_char_for_match, normalize_rune};
 use crate::ports::MatcherScratch;
 
 use super::dp_core::{run_matrix_dp, run_rolling_dp};
 use super::scoring::{
-    bonus_lut, initial_class, max_possible_bonus, score_contiguous_bonuses, BONUS_BOUNDARY,
-    BONUS_FIRST_CHAR_MULTIPLIER, I16_SAFE_PATTERN_LEN, MAX_TRACE_MATRIX_CELLS, SCORE_MATCH,
+    bonus_boundary_white, bonus_lut, initial_class, max_possible_bonus, score_contiguous_bonuses,
+    score_equal_match, score_exact_boundary, BONUS_BOUNDARY, BONUS_FIRST_CHAR_MULTIPLIER,
+    I16_SAFE_PATTERN_LEN, MAX_TRACE_MATRIX_CELLS, SCORE_MATCH,
 };
 
 fn decode_utf8_lossy_into(bytes: &[u8], chars: &mut Vec<char>, byte_offsets: &mut Vec<usize>) {
@@ -49,7 +53,7 @@ fn decode_utf8_lossy_into(bytes: &[u8], chars: &mut Vec<char>, byte_offsets: &mu
 fn prepare_unicode_scratch(
     text: &[u8],
     case_sensitive: bool,
-    literal: bool,
+    pre_fold_latin: bool,
     scheme: ScoreScheme,
     scratch: &mut MatcherScratch,
 ) {
@@ -63,7 +67,7 @@ fn prepare_unicode_scratch(
     let b_lut = bonus_lut(scheme);
     let mut prev_cls = initial_class(scheme);
     for &ch in &scratch.text_chars {
-        let norm = normalize_char_for_match(ch, case_sensitive, literal);
+        let norm = normalize_char_for_match(ch, case_sensitive, !pre_fold_latin);
         scratch.norm_chars.push(norm);
         let curr_cls = char_class_unicode(ch, scheme) as u8;
         scratch
@@ -71,6 +75,38 @@ fn prepare_unicode_scratch(
             .push(b_lut[((prev_cls as usize) << 3) | (curr_cls as usize)]);
         prev_cls = curr_cls;
     }
+}
+
+/// Asymmetric character match matching `fzf 0.70.0`:
+/// when `fold_ascii_pat` is true (non-literal, mixed/non-ASCII pattern), ASCII pattern chars
+/// match Latin-folded text chars while non-ASCII pattern chars require exact case-folded equality.
+#[inline(always)]
+fn unicode_char_matches(tc_folded: char, pat_char: char, fold_ascii_pat: bool) -> bool {
+    tc_folded == pat_char
+        || (fold_ascii_pat && pat_char.is_ascii() && normalize_rune(tc_folded) == pat_char)
+}
+
+#[inline]
+fn unicode_slice_matches(
+    norm: &[char],
+    pat: &[char],
+    start: usize,
+    fold_ascii_pat: bool,
+) -> bool {
+    if !fold_ascii_pat {
+        return norm[start..start + pat.len()] == *pat;
+    }
+    norm[start..start + pat.len()]
+        .iter()
+        .zip(pat.iter())
+        .all(|(&tc, &pc)| unicode_char_matches(tc, pc, true))
+}
+
+#[inline(always)]
+fn has_unicode_word_boundaries(chars: &[char], start: usize, end: usize) -> bool {
+    let left_ok = start == 0 || !chars[start - 1].is_alphanumeric();
+    let right_ok = end == chars.len() || !chars[end].is_alphanumeric();
+    left_ok && right_ok
 }
 
 pub(super) fn match_term_unicode(
@@ -85,28 +121,49 @@ pub(super) fn match_term_unicode(
     let pat = &term.norm_chars;
     let m = pat.len();
     if m == 0 {
-        return Some(TermMatch {
-            score: 0,
-            begin: 0,
-            end: 0,
-        });
+        return Some(TermMatch::ZERO);
     }
     if text.is_empty() {
         return None;
     }
 
-    prepare_unicode_scratch(text, term.case_sensitive, literal, scheme, scratch);
+    // Pure-ASCII patterns in non-literal mode can pre-fold every text character once in O(n),
+    // keeping inner DP comparisons to plain equality. Mixed/non-ASCII patterns keep text chars
+    // case-folded only and apply Latin folding selectively on ASCII pattern characters.
+    let pre_fold_latin = term.is_ascii && !literal;
+    let fold_ascii_pat = !term.is_ascii && !literal;
+
+    prepare_unicode_scratch(text, term.case_sensitive, pre_fold_latin, scheme, scratch);
     let n = scratch.norm_chars.len();
     if m > n {
         return None;
     }
 
     match term.kind {
-        TermKind::Fuzzy => fuzzy_match_v2_unicode(pat, scheme, forward, scratch, out_positions),
-        TermKind::Exact => exact_match_unicode(pat, scheme, scratch, out_positions),
-        TermKind::Prefix => prefix_match_unicode(pat, scratch, out_positions),
-        TermKind::Suffix => suffix_match_unicode(pat, scratch, out_positions),
-        TermKind::Equal => equal_match_unicode(pat, scratch, out_positions),
+        TermKind::Fuzzy => fuzzy_match_v2_unicode(
+            pat,
+            scheme,
+            forward,
+            fold_ascii_pat,
+            scratch,
+            out_positions,
+        ),
+        TermKind::Exact => {
+            exact_match_unicode(pat, forward, fold_ascii_pat, scratch, out_positions)
+        }
+        TermKind::ExactBoundary => exact_boundary_match_unicode(
+            pat,
+            scheme,
+            forward,
+            fold_ascii_pat,
+            scratch,
+            out_positions,
+        ),
+        TermKind::Prefix => prefix_match_unicode(pat, fold_ascii_pat, scratch, out_positions),
+        TermKind::Suffix => suffix_match_unicode(pat, fold_ascii_pat, scratch, out_positions),
+        TermKind::Equal => {
+            equal_match_unicode(pat, scheme, fold_ascii_pat, scratch, out_positions)
+        }
     }
 }
 
@@ -114,6 +171,7 @@ fn fuzzy_match_v2_unicode(
     pat: &[char],
     scheme: ScoreScheme,
     forward: bool,
+    fold_ascii_pat: bool,
     scratch: &mut MatcherScratch,
     out_positions: Option<&mut Vec<usize>>,
 ) -> Option<TermMatch> {
@@ -126,7 +184,7 @@ fn fuzzy_match_v2_unicode(
         let mut best_idx = 0usize;
         if forward {
             for idx in 0..n {
-                if scratch.norm_chars[idx] == target {
+                if unicode_char_matches(scratch.norm_chars[idx], target, fold_ascii_pat) {
                     let b = scratch.bonus_u[idx];
                     if b > best_bonus {
                         best_bonus = b;
@@ -140,7 +198,7 @@ fn fuzzy_match_v2_unicode(
         } else {
             let max_b = max_possible_bonus(scheme);
             for idx in (0..n).rev() {
-                if scratch.norm_chars[idx] == target {
+                if unicode_char_matches(scratch.norm_chars[idx], target, fold_ascii_pat) {
                     let b = scratch.bonus_u[idx];
                     if b > best_bonus {
                         best_bonus = b;
@@ -155,18 +213,16 @@ fn fuzzy_match_v2_unicode(
         if best_bonus < 0 {
             return None;
         }
-        let byte_start = scratch.text_byte_offsets[best_idx];
-        let byte_end = scratch.text_byte_offsets[best_idx + 1];
         if let Some(pos_vec) = out_positions {
-            pos_vec.push(byte_start);
+            pos_vec.push(scratch.text_byte_offsets[best_idx]);
         }
         let score =
             (SCORE_MATCH as i32) + (best_bonus as i32) * (BONUS_FIRST_CHAR_MULTIPLIER as i32);
-        return Some(TermMatch {
+        return Some(TermMatch::single(
             score,
-            begin: byte_start.min(u32::MAX as usize) as u32,
-            end: byte_end.min(u32::MAX as usize) as u32,
-        });
+            best_idx.min(u32::MAX as usize) as u32,
+            (best_idx + 1).min(u32::MAX as usize) as u32,
+        ));
     }
 
     scratch.f_idx.clear();
@@ -175,7 +231,7 @@ fn fuzzy_match_v2_unicode(
     for &pch in pat {
         let mut found = None;
         while pos < n {
-            if scratch.norm_chars[pos] == pch {
+            if unicode_char_matches(scratch.norm_chars[pos], pch, fold_ascii_pat) {
                 found = Some(pos);
                 pos += 1;
                 break;
@@ -189,7 +245,7 @@ fn fuzzy_match_v2_unicode(
     let f_last = scratch.f_idx[m - 1];
     let mut eidx = f_last;
     for j in (f_last..n).rev() {
-        if scratch.norm_chars[j] == pat[m - 1] {
+        if unicode_char_matches(scratch.norm_chars[j], pat[m - 1], fold_ascii_pat) {
             eidx = j;
             break;
         }
@@ -214,7 +270,7 @@ fn fuzzy_match_v2_unicode(
         let f_i = scratch.f_idx[i];
         let mut found = f_i;
         for j in (f_i..rpos).rev() {
-            if scratch.norm_chars[j] == pat[i] {
+            if unicode_char_matches(scratch.norm_chars[j], pat[i], fold_ascii_pat) {
                 found = j;
                 break;
             }
@@ -230,12 +286,28 @@ fn fuzzy_match_v2_unicode(
     if let Some(pos_vec) = out_positions {
         if can_matrix_trace {
             return Some(if use_i16 {
-                dp_unicode_matrix_i16(pat, sidx, w, forward, scratch, Some(pos_vec))
+                dp_unicode_matrix_i16(
+                    pat,
+                    sidx,
+                    w,
+                    forward,
+                    fold_ascii_pat,
+                    scratch,
+                    Some(pos_vec),
+                )
             } else {
-                dp_unicode_matrix_i32(pat, sidx, w, forward, scratch, Some(pos_vec))
+                dp_unicode_matrix_i32(
+                    pat,
+                    sidx,
+                    w,
+                    forward,
+                    fold_ascii_pat,
+                    scratch,
+                    Some(pos_vec),
+                )
             });
         }
-        let tm = dp_unicode_rolling_i32(pat, sidx, w, forward, scratch);
+        let tm = dp_unicode_rolling_i32(pat, sidx, w, forward, fold_ascii_pat, scratch);
         for &char_idx in &scratch.f_idx[..m] {
             pos_vec.push(scratch.text_byte_offsets[char_idx]);
         }
@@ -243,9 +315,23 @@ fn fuzzy_match_v2_unicode(
     }
 
     if use_i16 {
-        Some(dp_unicode_rolling_i16(pat, sidx, w, forward, scratch))
+        Some(dp_unicode_rolling_i16(
+            pat,
+            sidx,
+            w,
+            forward,
+            fold_ascii_pat,
+            scratch,
+        ))
     } else {
-        Some(dp_unicode_rolling_i32(pat, sidx, w, forward, scratch))
+        Some(dp_unicode_rolling_i32(
+            pat,
+            sidx,
+            w,
+            forward,
+            fold_ascii_pat,
+            scratch,
+        ))
     }
 }
 
@@ -254,6 +340,7 @@ fn dp_unicode_rolling_i16(
     sidx: usize,
     w: usize,
     forward: bool,
+    fold_ascii_pat: bool,
     scratch: &mut MatcherScratch,
 ) -> TermMatch {
     let m = pat.len();
@@ -271,7 +358,6 @@ fn dp_unicode_rolling_i16(
     };
 
     let norm = &scratch.norm_chars;
-    let byte_offsets = &scratch.text_byte_offsets;
     if let Some(tm) = run_rolling_dp::<i16, i16>(
         m,
         sidx,
@@ -283,12 +369,11 @@ fn dp_unicode_rolling_i16(
         &mut scratch.h_row[..w],
         &mut scratch.c_row[..w],
         b_row,
-        |i, j| norm[j] == pat[i],
-        |char_idx| byte_offsets[char_idx],
+        |i, j| unicode_char_matches(norm[j], pat[i], fold_ascii_pat),
     ) {
         tm
     } else {
-        dp_unicode_matrix_i16(pat, sidx, w, forward, scratch, None)
+        dp_unicode_matrix_i16(pat, sidx, w, forward, fold_ascii_pat, scratch, None)
     }
 }
 
@@ -297,6 +382,7 @@ fn dp_unicode_rolling_i32(
     sidx: usize,
     w: usize,
     forward: bool,
+    fold_ascii_pat: bool,
     scratch: &mut MatcherScratch,
 ) -> TermMatch {
     let m = pat.len();
@@ -305,7 +391,6 @@ fn dp_unicode_rolling_i32(
     let mut b_row = vec![0usize; w];
 
     let norm = &scratch.norm_chars;
-    let byte_offsets = &scratch.text_byte_offsets;
     if let Some(tm) = run_rolling_dp::<i32, usize>(
         m,
         sidx,
@@ -317,12 +402,11 @@ fn dp_unicode_rolling_i32(
         &mut h_row,
         &mut c_row,
         &mut b_row,
-        |i, j| norm[j] == pat[i],
-        |char_idx| byte_offsets[char_idx],
+        |i, j| unicode_char_matches(norm[j], pat[i], fold_ascii_pat),
     ) {
         tm
     } else {
-        dp_unicode_matrix_i32(pat, sidx, w, forward, scratch, None)
+        dp_unicode_matrix_i32(pat, sidx, w, forward, fold_ascii_pat, scratch, None)
     }
 }
 
@@ -331,6 +415,7 @@ fn dp_unicode_matrix_i16(
     sidx: usize,
     w: usize,
     forward: bool,
+    fold_ascii_pat: bool,
     scratch: &mut MatcherScratch,
     out_positions: Option<&mut Vec<usize>>,
 ) -> TermMatch {
@@ -355,7 +440,7 @@ fn dp_unicode_matrix_i16(
         &mut scratch.h_matrix[..total],
         &mut scratch.c_matrix[..total],
         out_positions,
-        |i, j| norm[j] == pat[i],
+        |i, j| unicode_char_matches(norm[j], pat[i], fold_ascii_pat),
         |char_idx| byte_offsets[char_idx],
     )
 }
@@ -365,6 +450,7 @@ fn dp_unicode_matrix_i32(
     sidx: usize,
     w: usize,
     forward: bool,
+    fold_ascii_pat: bool,
     scratch: &mut MatcherScratch,
     out_positions: Option<&mut Vec<usize>>,
 ) -> TermMatch {
@@ -385,14 +471,16 @@ fn dp_unicode_matrix_i32(
         &mut h_mat,
         &mut c_mat,
         out_positions,
-        |i, j| norm[j] == pat[i],
+        |i, j| unicode_char_matches(norm[j], pat[i], fold_ascii_pat),
         |char_idx| byte_offsets[char_idx],
     )
 }
 
+/// Exact Unicode substring match matching `fzf 0.70.0` `ExactMatchNaive`.
 fn exact_match_unicode(
     pat: &[char],
-    scheme: ScoreScheme,
+    forward: bool,
+    fold_ascii_pat: bool,
     scratch: &MatcherScratch,
     out_positions: Option<&mut Vec<usize>>,
 ) -> Option<TermMatch> {
@@ -402,33 +490,90 @@ fn exact_match_unicode(
     if m > n {
         return None;
     }
-    let max_b = max_possible_bonus(scheme) as i32;
-    let max_theoretical_score = (m as i32)
-        .saturating_mul((SCORE_MATCH as i32) + max_b)
-        .saturating_add(max_b);
 
-    let mut best_score = i32::MIN;
+    let mut best_bonus: i16 = -1;
     let mut best_idx = 0usize;
-    for idx in (0..=n - m).rev() {
-        if norm[idx..idx + m] == *pat {
-            let score = score_contiguous_bonuses(&scratch.bonus_u, idx, m);
-            if score > best_score {
-                best_score = score;
-                best_idx = idx;
-                if score == max_theoretical_score {
-                    break;
+    if forward {
+        for idx in 0..=n - m {
+            if unicode_slice_matches(norm, pat, idx, fold_ascii_pat) {
+                let bonus = scratch.bonus_u[idx];
+                if bonus > best_bonus {
+                    best_bonus = bonus;
+                    best_idx = idx;
+                    if bonus >= BONUS_BOUNDARY {
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        for idx in (0..=n - m).rev() {
+            if unicode_slice_matches(norm, pat, idx, fold_ascii_pat) {
+                let bonus = scratch.bonus_u[idx];
+                if bonus > best_bonus {
+                    best_bonus = bonus;
+                    best_idx = idx;
+                    if bonus >= BONUS_BOUNDARY {
+                        break;
+                    }
                 }
             }
         }
     }
-    if best_score == i32::MIN {
+    if best_bonus < 0 {
         return None;
     }
+    let score = score_contiguous_bonuses(&scratch.bonus_u, best_idx, m);
     Some(finish_contiguous_unicode(
         scratch,
         best_idx,
         best_idx + m,
-        best_score,
+        score,
+        out_positions,
+    ))
+}
+
+/// Exact Unicode word-boundary match (`'word'`) matching `fzf 0.70.0`.
+fn exact_boundary_match_unicode(
+    pat: &[char],
+    scheme: ScoreScheme,
+    forward: bool,
+    fold_ascii_pat: bool,
+    scratch: &MatcherScratch,
+    out_positions: Option<&mut Vec<usize>>,
+) -> Option<TermMatch> {
+    let m = pat.len();
+    let norm = &scratch.norm_chars;
+    let n = norm.len();
+    if m > n {
+        return None;
+    }
+
+    let found = if forward {
+        (0..=n - m).find(|&idx| {
+            unicode_slice_matches(norm, pat, idx, fold_ascii_pat)
+                && has_unicode_word_boundaries(&scratch.text_chars, idx, idx + m)
+        })
+    } else {
+        (0..=n - m).rev().find(|&idx| {
+            unicode_slice_matches(norm, pat, idx, fold_ascii_pat)
+                && has_unicode_word_boundaries(&scratch.text_chars, idx, idx + m)
+        })
+    }?;
+
+    let prev_is_us = found > 0 && scratch.text_chars[found - 1] == '_';
+    let next_is_us = found + m < n && scratch.text_chars[found + m] == '_';
+    let first_bonus = if found == 0 {
+        bonus_boundary_white(scheme)
+    } else {
+        scratch.bonus_u[found]
+    };
+    let score = score_exact_boundary(m, first_bonus, prev_is_us, next_is_us, scheme);
+    Some(finish_contiguous_unicode(
+        scratch,
+        found,
+        found + m,
+        score,
         out_positions,
     ))
 }
@@ -466,22 +611,23 @@ fn finish_contiguous_unicode(
     if let Some(pos_vec) = out_positions {
         pos_vec.extend_from_slice(&scratch.text_byte_offsets[start..end]);
     }
-    TermMatch {
+    TermMatch::single(
         score,
-        begin: scratch.text_byte_offsets[start].min(u32::MAX as usize) as u32,
-        end: scratch.text_byte_offsets[end].min(u32::MAX as usize) as u32,
-    }
+        start.min(u32::MAX as usize) as u32,
+        end.min(u32::MAX as usize) as u32,
+    )
 }
 
 fn prefix_match_unicode(
     pat: &[char],
+    fold_ascii_pat: bool,
     scratch: &MatcherScratch,
     out_positions: Option<&mut Vec<usize>>,
 ) -> Option<TermMatch> {
     let m = pat.len();
     let norm = &scratch.norm_chars;
     let start = trim_unicode_start(&scratch.text_chars, pat[0].is_whitespace());
-    if norm.len() - start < m || norm[start..start + m] != *pat {
+    if norm.len() - start < m || !unicode_slice_matches(norm, pat, start, fold_ascii_pat) {
         return None;
     }
     let score = score_contiguous_bonuses(&scratch.bonus_u, start, m);
@@ -496,6 +642,7 @@ fn prefix_match_unicode(
 
 fn suffix_match_unicode(
     pat: &[char],
+    fold_ascii_pat: bool,
     scratch: &MatcherScratch,
     out_positions: Option<&mut Vec<usize>>,
 ) -> Option<TermMatch> {
@@ -506,7 +653,7 @@ fn suffix_match_unicode(
         return None;
     }
     let start = end - m;
-    if norm[start..end] != *pat {
+    if !unicode_slice_matches(norm, pat, start, fold_ascii_pat) {
         return None;
     }
     let score = score_contiguous_bonuses(&scratch.bonus_u, start, m);
@@ -521,6 +668,8 @@ fn suffix_match_unicode(
 
 fn equal_match_unicode(
     pat: &[char],
+    scheme: ScoreScheme,
+    fold_ascii_pat: bool,
     scratch: &MatcherScratch,
     out_positions: Option<&mut Vec<usize>>,
 ) -> Option<TermMatch> {
@@ -528,10 +677,10 @@ fn equal_match_unicode(
     let norm = &scratch.norm_chars;
     let start = trim_unicode_start(&scratch.text_chars, pat[0].is_whitespace());
     let end = trim_unicode_end(&scratch.text_chars, pat[m - 1].is_whitespace());
-    if end < start || end - start != m || norm[start..end] != *pat {
+    if end < start || end - start != m || !unicode_slice_matches(norm, pat, start, fold_ascii_pat) {
         return None;
     }
-    let score = score_contiguous_bonuses(&scratch.bonus_u, start, m);
+    let score = score_equal_match(m, scheme);
     Some(finish_contiguous_unicode(
         scratch,
         start,

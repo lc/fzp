@@ -10,6 +10,8 @@ mod sse2;
 #[cfg(test)]
 mod tests;
 
+use crate::text::is_fzf_ascii_whitespace;
+
 pub use scalar::eq_bytes;
 
 /// 32-byte lookup window for prefix-masking a 16-byte SIMD vector at lane `k in 0..16`:
@@ -362,10 +364,10 @@ pub fn trimmed_char_len_ascii_hint(bytes: &[u8], is_ascii: bool) -> u32 {
     }
     let mut start = 0usize;
     let mut end = bytes.len();
-    while start < end && bytes[start].is_ascii_whitespace() {
+    while start < end && is_fzf_ascii_whitespace(bytes[start]) {
         start += 1;
     }
-    while end > start && bytes[end - 1].is_ascii_whitespace() {
+    while end > start && is_fzf_ascii_whitespace(bytes[end - 1]) {
         end -= 1;
     }
     (end - start).min(u32::MAX as usize) as u32
@@ -382,10 +384,10 @@ pub fn trimmed_char_len(bytes: &[u8]) -> u32 {
     }
     let mut start = 0usize;
     let mut end = bytes.len();
-    while start < end && bytes[start].is_ascii_whitespace() {
+    while start < end && is_fzf_ascii_whitespace(bytes[start]) {
         start += 1;
     }
-    while end > start && bytes[end - 1].is_ascii_whitespace() {
+    while end > start && is_fzf_ascii_whitespace(bytes[end - 1]) {
         end -= 1;
     }
     let trimmed = &bytes[start..end];

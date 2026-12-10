@@ -4,7 +4,7 @@ use crate::domain::{
     CaseMode, OrClause, QueryPlan, RefinementRelation, SearchConfig, Term, TermKind,
 };
 use crate::matcher::simd;
-use crate::matcher::unicode::normalize_char_for_match;
+use crate::matcher::unicode::{case_fold_char, lowercase_char, normalize_rune};
 use crate::ports::QueryCompiler;
 
 /// Compiles `fzf` extended-search query strings into CNF `QueryPlan`s and proves
@@ -47,9 +47,11 @@ impl FzfQueryCompiler {
             .iter()
             .map(|&b| b.to_ascii_lowercase())
             .collect();
+        // Asymmetric Unicode normalization (`fzf 0.70.0`): pattern characters are only
+        // case-folded, never accent-folded, so `'á'` does not match `'a'` or `'à'`.
         let norm_chars: Vec<char> = s
             .chars()
-            .map(|c| normalize_char_for_match(c, case_sensitive, config.literal))
+            .map(|c| case_fold_char(c, case_sensitive))
             .collect();
         let rarest_pat = if case_sensitive {
             &raw_pattern
@@ -89,6 +91,18 @@ impl FzfQueryCompiler {
             }
         }
 
+        let mut suffix = false;
+        if s != "$" && s.ends_with('$') {
+            suffix = true;
+            s = &s[..s.len() - 1];
+        }
+
+        // `'word'` / `!'word'` exact word-boundary match (takes precedence even under `-e`).
+        if s.len() > 2 && s.starts_with('\'') && s.ends_with('\'') {
+            let inner = &s[1..s.len() - 1];
+            return Self::build_term(inner, TermKind::ExactBoundary, inverse, config);
+        }
+
         if let Some(rest) = s.strip_prefix('\'') {
             exact = !exact;
             s = rest;
@@ -104,20 +118,9 @@ impl FzfQueryCompiler {
         }
 
         let mut prefix = false;
-        let mut suffix = false;
-
         if let Some(rest) = s.strip_prefix('^') {
             prefix = true;
             s = rest;
-        }
-
-        if prefix && s == "$" {
-            // `fzf` skips bare `^$` in extended-search mode.
-            return None;
-        }
-        if s.len() > 1 && s.ends_with('$') {
-            suffix = true;
-            s = &s[..s.len() - 1];
         }
 
         if s.is_empty() {
@@ -202,10 +205,10 @@ fn clause_smith_key(clause: &OrClause) -> (u8, u16, u16) {
         (false, TermKind::Prefix | TermKind::Suffix) => (1, 1000 - m, rarest_w),
         // Tier 2: O(m) negated anchored checks (shorter rejects more)
         (true, TermKind::Prefix | TermKind::Suffix | TermKind::Equal) => (2, m, 0),
-        // Tier 3: positive Exact (SIMD find_subslice; rarer & longer first)
-        (false, TermKind::Exact) => (3, rarest_w, 1000 - m),
-        // Tier 4: negated Exact (`!test`, `!d`): by contrapositive, shorter rejects more.
-        (true, TermKind::Exact) => (4, m, 100 - rarest_w.min(100)),
+        // Tier 3: positive Exact / ExactBoundary (SIMD find_subslice; rarer & longer first)
+        (false, TermKind::Exact | TermKind::ExactBoundary) => (3, rarest_w, 1000 - m),
+        // Tier 4: negated Exact / ExactBoundary (`!test`, `!'test'`): shorter rejects more.
+        (true, TermKind::Exact | TermKind::ExactBoundary) => (4, m, 100 - rarest_w.min(100)),
         // Tier 5: positive Fuzzy: rarer byte, case-sensitive, longer pattern first.
         (false, TermKind::Fuzzy) => {
             let cs_bonus = if t.case_sensitive { 0 } else { 15 };
@@ -275,7 +278,6 @@ fn tokenize_extended(query: &str) -> Vec<(String, bool)> {
     let mut i = 0;
 
     while i < n {
-        // Skip unescaped separator spaces
         while i < n && bytes[i] == b' ' {
             i += 1;
         }
@@ -295,7 +297,6 @@ fn tokenize_extended(query: &str) -> Vec<(String, bool)> {
             } else if bytes[i] == b' ' {
                 break;
             } else {
-                // Advance one full UTF-8 char
                 let ch = query[i..].chars().next().unwrap();
                 tok.push(ch);
                 i += ch.len_utf8();
@@ -346,36 +347,34 @@ impl QueryCompiler for FzfQueryCompiler {
             };
         }
 
-        // Single standalone `|` matches literal `|` (matching `fzf`).
-        if tokens.len() == 1 && tokens[0].1 {
-            let kind = if config.exact_default {
-                TermKind::Exact
-            } else {
-                TermKind::Fuzzy
-            };
-            let mut clauses = Vec::new();
-            if let Some(term) = Self::build_term("|", kind, false, config) {
-                clauses.push(OrClause { terms: vec![term] });
-            }
-            return QueryPlan {
-                clauses,
-                literal: config.literal,
-                forward,
-            };
-        }
-
         let mut clauses: Vec<OrClause> = Vec::new();
         let mut join_or = false;
+        let mut prev_was_or_pipe = false;
 
         for (tok, is_pipe) in tokens {
-            if is_pipe {
-                // Only join as OR if a preceding clause exists; consecutive/trailing `|` are harmless.
-                if !clauses.is_empty() {
-                    join_or = true;
-                }
+            // A standalone `|` acts as an OR operator only when it follows at least one compiled
+            // clause and does not immediately follow another OR `|`. Leading `|` and consecutive
+            // `|` (e.g. `| |`, `| foo`, `foo | | bar`) are compiled as literal `|` terms, while
+            // empty modifiers such as bare `!` between `|` and a term keep `join_or` active.
+            if is_pipe && !clauses.is_empty() && !prev_was_or_pipe {
+                join_or = true;
+                prev_was_or_pipe = true;
                 continue;
             }
-            if let Some(term) = Self::parse_extended_token(&tok, config) {
+            prev_was_or_pipe = false;
+
+            let parsed = if is_pipe {
+                let kind = if config.exact_default {
+                    TermKind::Exact
+                } else {
+                    TermKind::Fuzzy
+                };
+                Self::build_term("|", kind, false, config)
+            } else {
+                Self::parse_extended_token(&tok, config)
+            };
+
+            if let Some(term) = parsed {
                 if join_or {
                     if let Some(last) = clauses.last_mut() {
                         last.terms.push(term);
@@ -397,34 +396,54 @@ impl QueryCompiler for FzfQueryCompiler {
     }
 
     fn refinement_relation(&self, prev: &QueryPlan, next: &QueryPlan) -> RefinementRelation {
-        if prev == next {
+        if prev == next || (prev.clauses.is_empty() && next.clauses.is_empty()) {
             return RefinementRelation::Equivalent;
         }
         if prev.literal != next.literal {
             return RefinementRelation::General;
         }
         if prev.clauses.is_empty() {
-            return if next.clauses.is_empty() {
-                RefinementRelation::Equivalent
-            } else {
-                RefinementRelation::StrictRefinement
-            };
+            return RefinementRelation::StrictRefinement;
         }
         if next.clauses.is_empty() {
             return RefinementRelation::General;
         }
-
-        let next_implies_prev = plan_implies(next, prev);
-        if !next_implies_prev {
-            return RefinementRelation::General;
+        // Interactive mode skips rescoring on `Equivalent`, so only return `Equivalent` when
+        // scores and spans are guaranteed identical on every input (same `forward`, `literal`,
+        // and multiset of top-level clauses preserving each OR clause's internal order).
+        if prev.forward == next.forward && clauses_same_multiset(&prev.clauses, &next.clauses) {
+            return RefinementRelation::Equivalent;
         }
 
-        if plan_implies(prev, next) {
-            RefinementRelation::Equivalent
-        } else {
+        if plan_implies(next, prev) {
             RefinementRelation::StrictRefinement
+        } else {
+            RefinementRelation::General
         }
     }
+}
+
+/// Checks whether two CNF clause lists are equal as multisets, preserving each `OrClause`'s
+/// internal term order and multiplicity.
+fn clauses_same_multiset(a: &[OrClause], b: &[OrClause]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let mut matched = vec![false; b.len()];
+    for ca in a {
+        let Some(pos) = b
+            .iter()
+            .enumerate()
+            .position(|(j, cb)| !matched[j] && ca == cb)
+        else {
+            return false;
+        };
+        matched[pos] = true;
+    }
+    true
 }
 
 /// Returns `true` if `a => b` (every string matching CNF plan `a` must match CNF plan `b`).
@@ -437,70 +456,76 @@ fn plan_implies(a: &QueryPlan, b: &QueryPlan) -> bool {
     if a.clauses.is_empty() {
         return false;
     }
+    debug_assert_eq!(a.literal, b.literal);
+    let literal = a.literal;
     b.clauses
         .iter()
-        .all(|cb| a.clauses.iter().any(|ca| clause_implies(ca, cb)))
+        .all(|cb| a.clauses.iter().any(|ca| clause_implies(ca, cb, literal)))
 }
 
 /// Returns `true` if OR-clause `a` implies OR-clause `b`.
 ///
 /// Soundness: Every disjunct `ta` in `a` must imply at least one disjunct `tb` in `b`.
-fn clause_implies(a: &OrClause, b: &OrClause) -> bool {
+fn clause_implies(a: &OrClause, b: &OrClause, literal: bool) -> bool {
     if a.terms.is_empty() {
         return false;
     }
     a.terms
         .iter()
-        .all(|ta| b.terms.iter().any(|tb| term_implies(ta, tb)))
+        .all(|ta| b.terms.iter().any(|tb| term_implies(ta, tb, literal)))
 }
 
 /// Returns `true` if atomic term `a` implies atomic term `b` for EVERY possible input string.
-fn term_implies(a: &Term, b: &Term) -> bool {
+fn term_implies(a: &Term, b: &Term, literal: bool) -> bool {
     match (a.inverse, b.inverse) {
-        (false, false) => pos_term_implies(a, b),
+        (false, false) => pos_term_implies(a, b, literal),
         // Contrapositive: `!a => !b` iff `b => a`.
         // Example: `!a => !ab` because `ab => a`, while `!ab` does not imply `!a`.
-        (true, true) => pos_term_implies(b, a),
+        (true, true) => pos_term_implies(b, a, literal),
         // Cannot prove positive implies negative or vice versa over arbitrary strings.
         _ => false,
     }
 }
 
+/// Returns `true` iff every text character matching `ca` (under `a_cs`, `literal`) also matches
+/// `cb` (under `b_cs`, `literal`), assuming `!(b_cs && !a_cs)`.
+///
+/// Sound under asymmetric normalization: a non-ASCII pattern char `ca` only matches itself
+/// (up to case), so it implies an ASCII `cb` iff `normalize_rune(ca_eff) == cb`, whereas an
+/// ASCII `ca` never implies a non-ASCII `cb`.
+#[inline]
+fn pattern_char_implies(ca: char, a_cs: bool, cb: char, b_cs: bool, literal: bool) -> bool {
+    let ca_eff = if !b_cs && a_cs {
+        lowercase_char(ca)
+    } else {
+        ca
+    };
+    if ca_eff == cb {
+        return true;
+    }
+    !literal && cb.is_ascii() && !ca.is_ascii() && normalize_rune(ca_eff) == cb
+}
+
 /// Returns `true` if positive predicate of `a` implies positive predicate of `b`
 /// (assuming both plans share the same `literal` setting).
-fn pos_term_implies(a: &Term, b: &Term) -> bool {
+fn pos_term_implies(a: &Term, b: &Term, literal: bool) -> bool {
     // If `b` is case-sensitive, `a` MUST also be case-sensitive (otherwise `a` accepts wrong case).
     if b.case_sensitive && !a.case_sensitive {
         return false;
     }
 
+    let pa: &[char] = &a.norm_chars;
     let pb: &[char] = &b.norm_chars;
     if pb.is_empty() {
         return true;
     }
-
-    // If `b` is case-insensitive and `a` is case-sensitive, lowercase `a.norm_chars` to compare.
-    let lowered_a: Vec<char>;
-    let pa: &[char] = if !b.case_sensitive && a.case_sensitive {
-        lowered_a = a
-            .norm_chars
-            .iter()
-            .map(|&c| {
-                if c.is_ascii() {
-                    c.to_ascii_lowercase()
-                } else {
-                    c.to_lowercase().next().unwrap_or(c)
-                }
-            })
-            .collect();
-        &lowered_a
-    } else {
-        &a.norm_chars
-    };
-
     if pa.len() < pb.len() {
         return false;
     }
+
+    let char_imp = |ca: char, cb: char| {
+        pattern_char_implies(ca, a.case_sensitive, cb, b.case_sensitive, literal)
+    };
 
     let pa_starts_ws = pa.first().is_some_and(|c| c.is_whitespace());
     let pb_starts_ws = pb.first().is_some_and(|c| c.is_whitespace());
@@ -508,44 +533,60 @@ fn pos_term_implies(a: &Term, b: &Term) -> bool {
     let pb_ends_ws = pb.last().is_some_and(|c| c.is_whitespace());
 
     match b.kind {
-        TermKind::Fuzzy => {
-            // Any positive term matching `pa` guarantees `pa` appears as a subsequence;
-            // if `pb` is a subsequence of `pa`, `pb` must appear as a subsequence of text.
-            is_char_subsequence(pa, pb)
-        }
+        TermKind::Fuzzy => is_char_subsequence(pa, pb, char_imp),
         TermKind::Exact => {
-            // Exact/Prefix/Suffix/Equal all guarantee contiguous occurrence of `pa`.
             matches!(
                 a.kind,
-                TermKind::Exact | TermKind::Prefix | TermKind::Suffix | TermKind::Equal
-            ) && is_char_subslice(pa, pb)
+                TermKind::Exact
+                    | TermKind::ExactBoundary
+                    | TermKind::Prefix
+                    | TermKind::Suffix
+                    | TermKind::Equal
+            ) && is_char_subslice(pa, pb, char_imp)
+        }
+        TermKind::ExactBoundary => {
+            matches!(a.kind, TermKind::ExactBoundary | TermKind::Equal)
+                && pa.len() == pb.len()
+                && chars_imply_slice(pa, pb, char_imp)
         }
         TermKind::Prefix => {
-            // Prefix/Equal guarantee text starts with `pa` (with matching leading-ws trimming).
             matches!(a.kind, TermKind::Prefix | TermKind::Equal)
                 && pa_starts_ws == pb_starts_ws
-                && pa.starts_with(pb)
+                && chars_imply_slice(&pa[..pb.len()], pb, char_imp)
         }
         TermKind::Suffix => {
-            // Suffix/Equal guarantee text ends with `pa` (with matching trailing-ws trimming).
             matches!(a.kind, TermKind::Suffix | TermKind::Equal)
                 && pa_ends_ws == pb_ends_ws
-                && pa.ends_with(pb)
+                && chars_imply_slice(&pa[pa.len() - pb.len()..], pb, char_imp)
         }
         TermKind::Equal => {
             a.kind == TermKind::Equal
                 && pa_starts_ws == pb_starts_ws
                 && pa_ends_ws == pb_ends_ws
-                && pa == pb
+                && pa.len() == pb.len()
+                && chars_imply_slice(pa, pb, char_imp)
         }
     }
 }
 
 #[inline]
-fn is_char_subsequence(haystack: &[char], needle: &[char]) -> bool {
+fn chars_imply_slice(
+    a: &[char],
+    b: &[char],
+    char_imp: impl Fn(char, char) -> bool,
+) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(&ca, &cb)| char_imp(ca, cb))
+}
+
+#[inline]
+fn is_char_subsequence(
+    haystack: &[char],
+    needle: &[char],
+    char_imp: impl Fn(char, char) -> bool,
+) -> bool {
     let mut j = 0;
     for &c in haystack {
-        if j < needle.len() && c == needle[j] {
+        if j < needle.len() && char_imp(c, needle[j]) {
             j += 1;
             if j == needle.len() {
                 return true;
@@ -556,223 +597,22 @@ fn is_char_subsequence(haystack: &[char], needle: &[char]) -> bool {
 }
 
 #[inline]
-fn is_char_subslice(haystack: &[char], needle: &[char]) -> bool {
+fn is_char_subslice(
+    haystack: &[char],
+    needle: &[char],
+    char_imp: impl Fn(char, char) -> bool,
+) -> bool {
     if needle.is_empty() {
         return true;
     }
     if needle.len() > haystack.len() {
         return false;
     }
-    haystack.windows(needle.len()).any(|w| w == needle)
+    haystack
+        .windows(needle.len())
+        .any(|w| w.iter().zip(needle.iter()).all(|(&ca, &cb)| char_imp(ca, cb)))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn compile(q: &str) -> QueryPlan {
-        FzfQueryCompiler.compile(q, &SearchConfig::default())
-    }
-
-    #[test]
-    fn parses_all_extended_search_constructs() {
-        let p = compile("'exact ^pre suf$ ^eq$ !inv !'invf !^invp !invs$ !^inve$ ''lit a\\ b");
-        assert_eq!(p.clauses.len(), 11);
-
-        let kinds: Vec<(TermKind, bool, &str)> = p
-            .clauses
-            .iter()
-            .map(|c| {
-                let t = &c.terms[0];
-                (t.kind, t.inverse, std::str::from_utf8(&t.raw_pattern).unwrap())
-            })
-            .collect();
-
-        assert_eq!(
-            kinds,
-            vec![
-                (TermKind::Exact, false, "exact"),
-                (TermKind::Prefix, false, "pre"),
-                (TermKind::Suffix, false, "suf"),
-                (TermKind::Equal, false, "eq"),
-                (TermKind::Exact, true, "inv"),
-                (TermKind::Fuzzy, true, "invf"),
-                (TermKind::Prefix, true, "invp"),
-                (TermKind::Suffix, true, "invs"),
-                (TermKind::Equal, true, "inve"),
-                (TermKind::Exact, false, "'lit"),
-                (TermKind::Fuzzy, false, "a b"),
-            ]
-        );
-    }
-
-    #[test]
-    fn parses_or_clauses_and_pipe_edge_cases() {
-        let p = compile("^core go$ | rb$ | py$");
-        assert_eq!(p.clauses.len(), 2);
-        assert_eq!(p.clauses[0].terms.len(), 1);
-        assert_eq!(p.clauses[1].terms.len(), 3);
-
-        // No spaces around `|` -> literal fuzzy `a|b`
-        let p2 = compile("a|b");
-        assert_eq!(p2.clauses.len(), 1);
-        assert_eq!(p2.clauses[0].terms.len(), 1);
-        assert_eq!(p2.clauses[0].terms[0].raw_pattern, b"a|b");
-
-        // Trailing `|` is harmless while typing
-        let p3 = compile("foo |");
-        assert_eq!(p3.clauses.len(), 1);
-        assert_eq!(p3.clauses[0].terms[0].raw_pattern, b"foo");
-
-        // Lone `|` matches literal `|`
-        let p4 = compile("|");
-        assert_eq!(p4.clauses.len(), 1);
-        assert_eq!(p4.clauses[0].terms[0].raw_pattern, b"|");
-    }
-
-    #[test]
-    fn smart_case_and_rarest_byte() {
-        let p_ci = compile("hello");
-        assert!(!p_ci.clauses[0].terms[0].case_sensitive);
-
-        let p_cs = compile("Hello");
-        assert!(p_cs.clauses[0].terms[0].case_sensitive);
-        // Case-sensitive uppercase 'H' has weight 5 (rarest).
-        assert_eq!(p_cs.clauses[0].terms[0].rarest_idx, 0);
-
-        let p_camel = compile("fooBar");
-        assert!(p_camel.clauses[0].terms[0].case_sensitive);
-        assert_eq!(p_camel.clauses[0].terms[0].rarest_idx, 3);
-
-        let p_cargo = compile("Cargo.toml");
-        assert!(p_cargo.clauses[0].terms[0].case_sensitive);
-        assert_eq!(p_cargo.clauses[0].terms[0].rarest_idx, 0);
-
-        // 'q' is much rarer than 'e', 'a', 'r', 't'
-        let p_rare = compile("eartq");
-        assert_eq!(p_rare.clauses[0].terms[0].rarest_idx, 4);
-
-        // Ultra-rare threshold check (`<= 30`)
-        assert!(is_ultra_rare_byte(b'A', true));
-        assert!(!is_ultra_rare_byte(b'A', false));
-        assert!(is_ultra_rare_byte(b'q', false));
-        assert!(is_ultra_rare_byte(b'7', false));
-        assert!(is_ultra_rare_byte(b'k', false));
-        assert!(is_ultra_rare_byte(b'@', false));
-        assert!(!is_ultra_rare_byte(b'.', false));
-        assert!(!is_ultra_rare_byte(b'm', false));
-        assert!(!is_ultra_rare_byte(b'e', false));
-    }
-
-    #[test]
-    fn smith_rule_conjunctive_eval_order_and_or_preservation() {
-        // `src .rs !test`: !test (Tier 4) -> .rs (Tier 5, '.'=45) -> src (Tier 5, 'c'=75)
-        let p = compile("src .rs !test");
-        let (order, len) = compute_conjunctive_eval_order(&p);
-        assert_eq!(len, 3);
-        assert_eq!(&order[..len], &[2, 1, 0]);
-
-        // Anchored prefix/suffix/equal beat fuzzy and negated exact.
-        let p2 = compile("src !test ^core .rs$ ^eq$");
-        let (o2, l2) = compute_conjunctive_eval_order(&p2);
-        assert_eq!(l2, 5);
-        assert_eq!(o2[0], 4); // ^eq$ (Tier 0)
-        assert!(o2[1] == 2 || o2[1] == 3); // ^core / .rs$ (Tier 1)
-        assert_eq!(o2[3], 1); // !test (Tier 4)
-        assert_eq!(o2[4], 0); // src (Tier 5)
-
-        // Multi-term OR clause internal order is never mutated.
-        let p3 = compile("src .py | .rs !test");
-        let (o3, l3) = compute_conjunctive_eval_order(&p3);
-        assert_eq!(l3, 3);
-        assert_eq!(&o3[..l3], &[2, 0, 1]); // !test, src, (.py | .rs)
-        assert_eq!(p3.clauses[1].terms[0].raw_pattern, b".py");
-        assert_eq!(p3.clauses[1].terms[1].raw_pattern, b".rs");
-
-        // > 16 clauses uses Vec variant cleanly and matches stack order on <= 16
-        let q20 = (0..20).map(|i| format!("t{i}")).collect::<Vec<_>>().join(" ");
-        let p20 = compile(&q20);
-        let ov = compute_conjunctive_eval_order_vec(&p20);
-        assert_eq!(ov.len(), 20);
-        let mut sorted_ov = ov.clone();
-        sorted_ov.sort_unstable();
-        assert_eq!(sorted_ov, (0..20).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn refinement_relation_soundness_and_contrapositive() {
-        let c = FzfQueryCompiler;
-
-        // Empty -> anything is StrictRefinement
-        assert_eq!(
-            c.refinement_relation(&compile(""), &compile("a")),
-            RefinementRelation::StrictRefinement
-        );
-        // Anything -> empty is General
-        assert_eq!(
-            c.refinement_relation(&compile("a"), &compile("")),
-            RefinementRelation::General
-        );
-        // Fuzzy extension: "fo" -> "foo" is StrictRefinement
-        assert_eq!(
-            c.refinement_relation(&compile("fo"), &compile("foo")),
-            RefinementRelation::StrictRefinement
-        );
-        // Smart-case tightening: "foo" (CI) -> "fooB" (CS) is StrictRefinement.
-        assert_eq!(
-            c.refinement_relation(&compile("foo"), &compile("fooB")),
-            RefinementRelation::StrictRefinement
-        );
-        // Smart-case loosening: "Foo" (CS) -> "foo" (CI) is General.
-        assert_eq!(
-            c.refinement_relation(&compile("Foo"), &compile("foo")),
-            RefinementRelation::General
-        );
-        // Exact implies Fuzzy: "ab" -> "'abc" is StrictRefinement
-        assert_eq!(
-            c.refinement_relation(&compile("ab"), &compile("'abc")),
-            RefinementRelation::StrictRefinement
-        );
-        // Prefix -> longer Prefix is StrictRefinement
-        assert_eq!(
-            c.refinement_relation(&compile("^src"), &compile("^src/m")),
-            RefinementRelation::StrictRefinement
-        );
-        // Suffix -> longer Suffix is StrictRefinement
-        assert_eq!(
-            c.refinement_relation(&compile(".rs$"), &compile("mod.rs$")),
-            RefinementRelation::StrictRefinement
-        );
-        // Adding AND clause is StrictRefinement
-        assert_eq!(
-            c.refinement_relation(&compile("foo"), &compile("foo bar")),
-            RefinementRelation::StrictRefinement
-        );
-        // Adding OR branch widens match set -> General.
-        assert_eq!(
-            c.refinement_relation(&compile("foo"), &compile("foo | bar")),
-            RefinementRelation::General
-        );
-        // Narrowing OR branch: "a | b" -> "ab | bc" is StrictRefinement.
-        assert_eq!(
-            c.refinement_relation(&compile("a | b"), &compile("ab | bc")),
-            RefinementRelation::StrictRefinement
-        );
-        // Contrapositive for negation:
-        // "!ab" -> "!a" is StrictRefinement (rejecting 'a' rejects strictly more than rejecting 'ab').
-        assert_eq!(
-            c.refinement_relation(&compile("!ab"), &compile("!a")),
-            RefinementRelation::StrictRefinement
-        );
-        // "!a" -> "!ab" is General (appending chars after `!` admits additional matches).
-        assert_eq!(
-            c.refinement_relation(&compile("!a"), &compile("!ab")),
-            RefinementRelation::General
-        );
-        // Equivalent reorder of AND clauses
-        assert_eq!(
-            c.refinement_relation(&compile("foo bar"), &compile("bar foo")),
-            RefinementRelation::Equivalent
-        );
-    }
-}
+#[path = "query_tests.rs"]
+mod tests;

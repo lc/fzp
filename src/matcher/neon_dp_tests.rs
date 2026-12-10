@@ -76,8 +76,8 @@ fn verify_batch_parity(query: &str, lines: &[&[u8]], scheme: ScoreScheme, needs_
         );
         if needs_span {
             assert_eq!(
-                (g.1.begin, g.1.end),
-                (e.1.begin, e.1.end),
+                (g.1.begin, g.1.min_end, g.1.end),
+                (e.1.begin, e.1.min_end, e.1.end),
                 "span mismatch q={query:?} scheme={scheme:?} line={:?}",
                 String::from_utf8_lossy(lines[g.0])
             );

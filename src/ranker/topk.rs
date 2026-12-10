@@ -142,16 +142,18 @@ mod tests {
             x ^= x << 17;
             let score = score_offset + ((x as u32 % score_mod as u32) as i32);
             let item_len = 5 + ((x >> 16) as u32 % 120);
-            let pathname_len = 1 + ((x >> 24) as u32 % item_len);
+            let pathname_base_start = (x >> 24) as u32 % item_len;
             let match_begin = (x >> 32) as u32 % item_len;
             let match_end = (match_begin + 1 + ((x >> 40) as u32 % 8)).min(item_len);
+            let match_min_end = match_begin + 1 + ((x >> 48) as u32 % (match_end - match_begin).max(1));
             out.push(ScoredItem {
                 score,
                 match_begin,
+                match_min_end: match_min_end.min(match_end),
                 match_end,
                 item_len,
                 sort_len: item_len,
-                pathname_len,
+                pathname_base_start,
                 item_index: (count - 1 - idx) as u32, // deliberately unsorted indices
                 slab_id: 0,
                 offset: idx as u32,
@@ -222,10 +224,11 @@ mod tests {
             items.push(ScoredItem {
                 score,
                 match_begin: 0,
+                match_min_end: 1,
                 match_end: 1,
                 item_len: 10,
                 sort_len: 10,
-                pathname_len: 5,
+                pathname_base_start: 5,
                 item_index: i,
                 slab_id: 0,
                 offset: i,

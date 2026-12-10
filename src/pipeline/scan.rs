@@ -11,12 +11,13 @@ use crate::ingest::partition_delimited_ranges;
 use crate::matcher::query::{byte_rarity_weight, is_ultra_rare_byte};
 use crate::matcher::simd::{
     find_byte, find_byte_or_non_ascii, find_delim_and_ascii_16, is_all_ascii, rfind_byte,
-    trimmed_char_len, trimmed_char_len_ascii_hint,
+    trimmed_char_len_ascii_hint,
 };
-use crate::matcher::smith_waterman::compute_pathname_len;
 use crate::ports::{CorpusStore, LineBatch, MatcherScratch, PlanEvaluator};
 use crate::text::ansi::strip_ansi_into;
+use crate::text::ansi_fields::apply_with_nth_ansi_into;
 use crate::text::fields::{apply_with_nth_into, eval_plan_on_nth, TokenSpan};
+use crate::text::{is_fzf_ascii_whitespace, pathname_base_start_runes};
 
 /// Dynamic work-stealing chunk size; keeps scheduling fine enough to avoid
 /// tail stragglers on heterogeneous P/E cores.
@@ -148,7 +149,6 @@ impl TransformScratch {
 /// scanning can jump across non-matching regions without splitting every line.
 pub(super) fn pick_rare_jump_anchor(plan: &QueryPlan, delim: u8) -> Option<RareJumpAnchor> {
     let mut best: Option<(u8, RareJumpAnchor)> = None;
-    let check_non_ascii = !plan.literal;
 
     for clause in &plan.clauses {
         if clause.terms.len() != 1 {
@@ -158,13 +158,16 @@ pub(super) fn pick_rare_jump_anchor(plan: &QueryPlan, delim: u8) -> Option<RareJ
         if t.inverse || !t.is_ascii || t.raw_pattern.len() < 2 {
             continue;
         }
+        // Under case-insensitive matching (including `--literal`), Unicode characters such as
+        // U+212A (Kelvin sign) fold to ASCII letters, so non-ASCII lines must not be skipped.
+        let check_non_ascii = !plan.literal || !t.case_sensitive;
         let pat = if t.case_sensitive {
             &t.raw_pattern
         } else {
             &t.lower_pattern
         };
         for &b in pat {
-            if b == delim || b.is_ascii_whitespace() {
+            if b == delim || is_fzf_ascii_whitespace(b) {
                 continue;
             }
             if is_ultra_rare_byte(b, t.case_sensitive) {
@@ -187,33 +190,57 @@ pub(super) fn pick_rare_jump_anchor(plan: &QueryPlan, delim: u8) -> Option<RareJ
     best.map(|(_, a)| a)
 }
 
+/// Counts leading trimmed whitespace runes consistently with `str::trim()` and
+/// `is_fzf_ascii_whitespace` (including `0x0B` vertical tab and Unicode whitespace).
 #[inline]
-fn leading_ascii_ws(line: &[u8]) -> u32 {
-    if line.is_empty() || line[0] > b' ' {
+fn leading_ws_runes(line: &[u8], is_ascii: bool) -> u32 {
+    if line.is_empty() {
         return 0;
     }
-    let mut lead = 0usize;
-    while lead < line.len() && line[lead].is_ascii_whitespace() {
-        lead += 1;
+    if is_ascii {
+        if line[0] > b' ' {
+            return 0;
+        }
+        let mut lead = 0usize;
+        while lead < line.len() && is_fzf_ascii_whitespace(line[lead]) {
+            lead += 1;
+        }
+        return lead.min(u32::MAX as usize) as u32;
     }
-    lead as u32
+    if line[0] < 0x80 && !is_fzf_ascii_whitespace(line[0]) {
+        return 0;
+    }
+    let prefix = match std::str::from_utf8(line) {
+        Ok(s) => s,
+        Err(err) => {
+            // Invalid UTF-8 decodes to U+FFFD (non-whitespace), so leading whitespace ends at `valid_up_to`.
+            let valid = err.valid_up_to();
+            std::str::from_utf8(&line[..valid]).unwrap_or("")
+        }
+    };
+    let count = prefix.chars().take_while(|c| c.is_whitespace()).count();
+    count.min(u32::MAX as usize) as u32
 }
 
-/// Adjust match end for `begin`/`end` tiebreaks to match `fzf`, which subtracts
-/// leading ASCII whitespace up to `begin` from `match_end` while keeping raw
-/// byte offsets for `pathname`.
+/// Subtracts leading trimmed whitespace runes from `min_end` and `end` when `Begin` or `End`
+/// tiebreak is active, matching `fzf`'s `whitePrefixLen` adjustment while keeping `match_begin`
+/// and `pathname_base_start` in untrimmed rune coordinates for `--tiebreak=pathname`.
 #[inline]
-pub(super) fn adjust_span_for_tiebreak(
+pub(super) fn adjust_ends_for_tiebreak(
     line: &[u8],
-    begin: u32,
+    is_ascii: bool,
+    min_end: u32,
     end: u32,
-    trim_end: bool,
+    trim_ws: bool,
 ) -> (u32, u32) {
-    if !trim_end || line.is_empty() || line[0] > b' ' {
-        return (begin, end);
+    if !trim_ws {
+        return (min_end, end);
     }
-    let lead = leading_ascii_ws(line).min(begin);
-    (begin, end.saturating_sub(lead))
+    let lead = leading_ws_runes(line, is_ascii);
+    if lead == 0 {
+        return (min_end, end);
+    }
+    (min_end.saturating_sub(lead), end.saturating_sub(lead))
 }
 
 #[inline]
@@ -235,19 +262,21 @@ pub(super) fn make_scored_item(
     trim_begin: bool,
     loc: ItemLoc,
 ) -> ScoredItem {
-    let pathname_len = if needs_pathname {
-        compute_pathname_len(line)
+    let pathname_base_start = if needs_pathname {
+        pathname_base_start_runes(line, is_ascii)
     } else {
         0
     };
-    let (adj_begin, adj_end) = adjust_span_for_tiebreak(line, tm.begin, tm.end, trim_begin);
+    let (adj_min_end, adj_end) =
+        adjust_ends_for_tiebreak(line, is_ascii, tm.min_end, tm.end, trim_begin);
     ScoredItem {
         score: tm.score,
-        match_begin: adj_begin,
+        match_begin: tm.begin,
+        match_min_end: adj_min_end,
         match_end: adj_end,
         item_len: line.len() as u32,
         sort_len: trimmed_char_len_ascii_hint(line, is_ascii),
-        pathname_len,
+        pathname_base_start,
         item_index: loc.item_index,
         slab_id: loc.slab_id,
         offset: loc.offset,
@@ -551,20 +580,31 @@ fn eval_line_transformed(
     scratch: &mut TransformScratch,
     loc: ItemLoc,
 ) -> Option<ScoredItem> {
-    let clean = if config.ansi {
-        strip_ansi_into(raw, &mut scratch.ansi_scratch)
-    } else {
-        raw
-    };
-    let view = if !config.field_transform.with_nth.is_empty() {
-        apply_with_nth_into(
-            clean,
-            &config.field_transform,
-            &mut scratch.tokens,
+    let view: &[u8] = if config.ansi && !config.field_transform.with_nth.is_empty() {
+        apply_with_nth_ansi_into(
+            raw,
+            &config.field_transform.delimiter,
+            &config.field_transform.with_nth,
+            &mut scratch.ansi_scratch,
             &mut scratch.display_scratch,
-        )
+        );
+        scratch.display_scratch.as_slice()
     } else {
-        clean
+        let clean = if config.ansi {
+            strip_ansi_into(raw, &mut scratch.ansi_scratch)
+        } else {
+            raw
+        };
+        if !config.field_transform.with_nth.is_empty() {
+            apply_with_nth_into(
+                clean,
+                &config.field_transform,
+                &mut scratch.tokens,
+                &mut scratch.display_scratch,
+            )
+        } else {
+            clean
+        }
     };
     let tm = eval_plan_on_nth(
         ctx.plan,
@@ -577,24 +617,25 @@ fn eval_line_transformed(
         &mut scratch.ranges,
     )?;
 
-    // `--tiebreak=length` uses the displayed (`--with-nth`, ANSI-stripped) text length,
-    // which equals the full ANSI-cleaned line when `--with-nth` is unset (matching `fzf`).
-    let sort_len = trimmed_char_len(view);
-    let raw_len = raw.len() as u32;
-    let pathname_len = if ctx.needs_pathname {
-        let view_base_start = (view.len() as u32).saturating_sub(compute_pathname_len(view));
-        raw_len.saturating_sub(view_base_start)
+    // `--tiebreak=length`, `pathname`, `begin`, and `end` are computed in rune units of
+    // the displayed (`--with-nth`, ANSI-stripped) view, matching `fzf`.
+    let view_ascii = is_all_ascii(view);
+    let sort_len = trimmed_char_len_ascii_hint(view, view_ascii);
+    let pathname_base_start = if ctx.needs_pathname {
+        pathname_base_start_runes(view, view_ascii)
     } else {
         0
     };
-    let (adj_begin, adj_end) = adjust_span_for_tiebreak(view, tm.begin, tm.end, ctx.trim_begin);
+    let (adj_min_end, adj_end) =
+        adjust_ends_for_tiebreak(view, view_ascii, tm.min_end, tm.end, ctx.trim_begin);
     Some(ScoredItem {
         score: tm.score,
-        match_begin: adj_begin,
+        match_begin: tm.begin,
+        match_min_end: adj_min_end,
         match_end: adj_end,
-        item_len: raw_len,
+        item_len: raw.len() as u32,
         sort_len,
-        pathname_len,
+        pathname_base_start,
         item_index: loc.item_index,
         slab_id: loc.slab_id,
         offset: loc.offset,

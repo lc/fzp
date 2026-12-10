@@ -17,7 +17,7 @@ pub(super) const DIRECT_SORT_THRESHOLD: usize = 4096;
 pub(super) const MAX_BUCKET_SPAN: i64 = 65_536;
 
 /// Maximum tiebreak key value (`< 2048`) for O(B) counting/radix sort (`sort_len`,
-/// `pathname_tiebreak_key`, `match_end` for `Begin` tiebreak).
+/// `pathname_tiebreak_key`, `match_min_end` for `Begin` tiebreak).
 pub(super) const MAX_LENGTH_BUCKETS: usize = 2048;
 
 /// Maximum 2D bucket table size for fused parallel radix scatter (`<= 64 KiB` for `u32` counts).

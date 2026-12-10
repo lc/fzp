@@ -154,12 +154,56 @@ pub(super) const fn initial_class(scheme: ScoreScheme) -> u8 {
 }
 
 #[inline(always)]
+pub(super) const fn bonus_boundary_white(scheme: ScoreScheme) -> i16 {
+    match scheme {
+        ScoreScheme::Default => BONUS_BOUNDARY_WHITE_DEFAULT, // 10
+        ScoreScheme::Path | ScoreScheme::History => BONUS_BOUNDARY, // 8
+    }
+}
+
+#[inline(always)]
 pub(super) const fn max_possible_bonus(scheme: ScoreScheme) -> i16 {
     match scheme {
         ScoreScheme::Default => BONUS_BOUNDARY_WHITE_DEFAULT, // 10
         ScoreScheme::Path => BONUS_BOUNDARY_DELIM_DEFAULT,      // 9
         ScoreScheme::History => BONUS_BOUNDARY,                 // 8
     }
+}
+
+/// Exact `fzf 0.70.0` `EqualMatch` score for a pattern of `char_len` characters.
+/// Independent of character classes so equal-length exact-line matches tie fairly.
+#[inline(always)]
+pub(super) fn score_equal_match(char_len: usize, scheme: ScoreScheme) -> i32 {
+    if char_len == 0 {
+        return 0;
+    }
+    let bw = bonus_boundary_white(scheme) as i32;
+    (SCORE_MATCH as i32 + bw)
+        .saturating_mul(char_len as i32)
+        .saturating_add(bw.saturating_mul((BONUS_FIRST_CHAR_MULTIPLIER - 1) as i32))
+}
+
+/// Exact `fzf 0.70.0` `ExactMatchBoundary` score for a boundary-delimited match of `char_len`
+/// characters, with `fzf`'s underscore boundary penalty (`-1`/`-2`/`-3` relative to `BONUS_BOUNDARY`).
+#[inline(always)]
+pub(super) fn score_exact_boundary(
+    char_len: usize,
+    first_bonus: i16,
+    prev_is_underscore: bool,
+    next_is_underscore: bool,
+    scheme: ScoreScheme,
+) -> i32 {
+    if char_len == 0 {
+        return 0;
+    }
+    let base = score_equal_match(char_len, scheme);
+    let extra: i16 = match (prev_is_underscore, next_is_underscore) {
+        (true, true) => BONUS_BOUNDARY - 3,
+        (true, false) => BONUS_BOUNDARY - 2,
+        (false, true) => BONUS_BOUNDARY - 1,
+        (false, false) => first_bonus,
+    };
+    base.saturating_add(extra as i32)
 }
 
 #[inline(always)]

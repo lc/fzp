@@ -1,21 +1,62 @@
 use std::io::{self, Cursor, Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 
 use crate::ingest::corpus::{
-    partition_delimited_ranges, stream_reader_passthrough, BufferedStdoutSink, CorpusArena,
-    VecSink, MAX_DIRECT_WRITE_BYTES,
+    partition_delimited_ranges, read_delimited_slab_bounded, stream_reader_passthrough,
+    BufferedStdoutSink, CorpusArena, VecSink, MAX_DIRECT_WRITE_BYTES,
 };
+use crate::ingest::stream::stream_reader_to_sender;
 use crate::ports::{CorpusStore, ResultSink};
 use crate::walker::WalkedBatch;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    )
+))]
 use crate::domain::ItemSpan;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    )
+))]
 use crate::ingest::mmap::ReadOnlyMmap;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    )
+))]
 use std::fs::{self, File};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    )
+))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn parse_records(bytes: &[u8], delim: u8) -> Vec<&[u8]> {
@@ -168,7 +209,17 @@ fn corpus_arena_from_walked_batches_roundtrip() {
     assert_eq!(arena.get_bytes(more[0]), b"delta.rs");
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    )
+))]
 #[test]
 fn read_only_mmap_regular_empty_and_dir() {
     static CTR: AtomicUsize = AtomicUsize::new(0);
@@ -374,7 +425,17 @@ fn stream_passthrough_empty_trailing_delim_nul_translation_and_eintr() {
     assert_eq!(sink.as_bytes(), expected.as_slice());
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    )
+))]
 #[test]
 fn read_only_mmap_maps_multipage_file_accurately() {
     static CTR: AtomicUsize = AtomicUsize::new(0);
@@ -408,4 +469,143 @@ fn read_only_mmap_maps_multipage_file_accurately() {
     drop(mmap);
     drop(file);
     let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn read_delimited_slab_rejects_oversized_single_record_and_accepts_exact_limit() {
+    let mut read_buf = [0u8; 8];
+
+    // Exact-limit record ending at EOF succeeds without truncation.
+    let mut slab = Vec::new();
+    let mut carry = Vec::new();
+    let exact = vec![b'a'; 32];
+    let hit_eof = read_delimited_slab_bounded(
+        &mut Cursor::new(&exact),
+        b'\n',
+        16,
+        32,
+        &mut read_buf,
+        &mut slab,
+        &mut carry,
+    )
+    .unwrap();
+    assert!(hit_eof);
+    assert_eq!(slab, exact);
+    assert!(carry.is_empty());
+
+    // Exact-limit record followed immediately by delimiter succeeds and preserves subsequent lines.
+    let mut exact_delim = vec![b'b'; 32];
+    exact_delim.push(b'\n');
+    exact_delim.extend_from_slice(b"next\n");
+    let mut cursor = Cursor::new(&exact_delim);
+    slab.clear();
+    carry.clear();
+    let hit_eof = read_delimited_slab_bounded(
+        &mut cursor,
+        b'\n',
+        16,
+        32,
+        &mut read_buf,
+        &mut slab,
+        &mut carry,
+    )
+    .unwrap();
+    assert!(!hit_eof);
+    assert_eq!(slab.len(), 32);
+    assert!(carry.is_empty());
+
+    // Single record exceeding max_slab returns InvalidData instead of truncating u32 offsets.
+    slab.clear();
+    carry.clear();
+    let too_long = vec![b'c'; 33];
+    let err = read_delimited_slab_bounded(
+        &mut Cursor::new(&too_long),
+        b'\n',
+        16,
+        32,
+        &mut read_buf,
+        &mut slab,
+        &mut carry,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn push_walked_batch_saturates_item_index_at_u32_max() {
+    let mut arena = CorpusArena::empty();
+    let mut batch = WalkedBatch::default();
+    batch.slab.extend_from_slice(b"ab");
+    batch.spans.push((0, 1));
+    batch.spans.push((1, 1));
+
+    let mut next_index = u32::MAX;
+    let spans = arena.push_walked_batch(batch, &mut next_index);
+    assert_eq!(spans[0].index, u32::MAX);
+    assert_eq!(spans[1].index, u32::MAX);
+    assert_eq!(next_index, u32::MAX);
+}
+
+#[test]
+fn buffered_stdout_sink_clears_buffer_on_flush_error_so_drop_does_not_retry() {
+    struct CountingFailWriter {
+        write_calls: Arc<AtomicUsize>,
+    }
+    impl Write for CountingFailWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    {
+        let mut sink = BufferedStdoutSink::with_capacity(
+            CountingFailWriter {
+                write_calls: calls.clone(),
+            },
+            64,
+        );
+        sink.write_item(b"hello", b'\n').unwrap();
+        let err = sink.flush().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+    // Dropping after failed flush must not issue a second write attempt.
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn stream_reader_flushes_trailing_partial_record_on_read_error() {
+    struct PartialThenErrorReader {
+        sent_first: bool,
+    }
+    impl Read for PartialThenErrorReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.sent_first {
+                self.sent_first = true;
+                let data = b"first_line\ntrailing_without_nl";
+                buf[..data.len()].copy_from_slice(data);
+                return Ok(data.len());
+            }
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "peer closed"))
+        }
+    }
+
+    let (tx, rx) = mpsc::sync_channel::<WalkedBatch>(8);
+    let cancel = AtomicBool::new(false);
+    let mut reader = PartialThenErrorReader { sent_first: false };
+    assert!(stream_reader_to_sender(&mut reader, b'\n', &cancel, &tx));
+    drop(tx);
+
+    let mut lines = Vec::new();
+    for batch in rx {
+        for i in 0..batch.len() {
+            lines.push(String::from_utf8(batch.get(i).to_vec()).unwrap());
+        }
+    }
+    assert_eq!(lines, vec!["first_line", "trailing_without_nl"]);
 }

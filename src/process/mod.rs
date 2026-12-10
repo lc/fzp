@@ -1,9 +1,16 @@
+//! Subprocess execution, process-group lifecycle safety, and async preview streaming.
+//!
+//! Centralizes POSIX process-control syscalls (`kill`, `pipe`, `isatty`, `open`, `dup2`, `close`)
+//! in `mod sys` so `group`, `executor`, and `preview` remain free of raw FFI.
+
 pub mod executor;
+pub mod group;
 pub mod preview;
 #[cfg(test)]
 mod tests;
 
 pub use executor::{MockActionExecutor, PosixActionExecutor, RecordedAction};
+pub use group::{ManagedProcessGroup, ProcessGroupRegistry};
 pub use preview::{AsyncPreviewRunner, MockPreviewRunner, MAX_PREVIEW_BYTES, MAX_PREVIEW_LINES};
 
 #[cfg(unix)]
@@ -12,12 +19,17 @@ use std::process::Command;
 
 #[cfg(unix)]
 mod sys {
-    use std::ffi::c_int;
+    use std::ffi::{c_char, c_int};
 
     pub const SIGKILL: c_int = 9;
+    pub const O_RDONLY: c_int = 0;
 
     extern "C" {
         pub fn kill(pid: c_int, sig: c_int) -> c_int;
+        pub fn isatty(fd: c_int) -> c_int;
+        pub fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+        pub fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+        pub fn close(fd: c_int) -> c_int;
     }
 
     #[cfg(all(
@@ -58,7 +70,6 @@ mod sys {
         extern "C" {
             fn pipe(fds: *mut c_int) -> c_int;
             fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
-            fn close(fd: c_int) -> c_int;
         }
         // SAFETY: `fds` is a writable 2-element `c_int` array matching the POSIX `pipe(2)` ABI.
         if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
@@ -133,6 +144,40 @@ pub fn kill_process_group(pid: u32) {
     #[cfg(not(unix))]
     {
         let _ = pid;
+    }
+}
+
+/// Reconnects stdin (fd 0) to `/dev/tty` (`O_RDONLY`) when fd 0 is not a TTY,
+/// preserving stdout (fd 1) and stderr (fd 2) for `become(...)` replacement processes.
+#[cfg(unix)]
+pub(crate) fn reconnect_stdin_to_tty() {
+    // SAFETY: `isatty(0)` takes no pointers and queries fd 0 in the kernel.
+    if unsafe { sys::isatty(0) } != 0 {
+        return;
+    }
+    // SAFETY: `c"/dev/tty"` is a static NUL-terminated C string and `O_RDONLY` does not
+    // include `O_CREAT`, so no variadic `mode` argument is read.
+    let tty_fd = unsafe { sys::open(c"/dev/tty".as_ptr(), sys::O_RDONLY) };
+    if tty_fd < 0 {
+        return;
+    }
+    if tty_fd != 0 {
+        loop {
+            // SAFETY: `tty_fd` is an open descriptor just returned by `open(2)`.
+            if unsafe { sys::dup2(tty_fd, 0) } >= 0 {
+                break;
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+        if tty_fd > 2 {
+            // SAFETY: `tty_fd` is a freshly opened descriptor > 2 not shared elsewhere;
+            // close once without retrying on `EINTR` (POSIX/Darwin close semantics).
+            unsafe {
+                let _ = sys::close(tty_fd);
+            }
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 use std::ffi::OsStr;
 use std::fs::{self, FileType, Metadata};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::domain::DirEntryKind;
@@ -85,16 +85,48 @@ fn file_type_to_kind(ft: FileType) -> DirEntryKind {
     }
 }
 
-#[inline]
-fn metadata_to_stat(meta: &Metadata) -> StatInfo {
-    #[cfg(unix)]
-    let (dev, ino) = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
+/// Computes a non-zero 128-bit identity from a canonicalized path on platforms
+/// without POSIX `(dev, ino)` metadata so symlink cycle detection works cleanly.
+#[cfg(any(not(unix), test))]
+pub(super) fn canonical_path_id(path: &Path) -> (u64, u64) {
+    let Ok(canon) = fs::canonicalize(path) else {
+        return (0, 0);
     };
-    #[cfg(not(unix))]
-    let (dev, ino) = (0u64, 0u64);
+    let bytes = canon.as_os_str().as_encoded_bytes();
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0xaf63_dc4c_8601_ec8c;
+    for &b in bytes {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= b as u64;
+    }
+    if h1 == 0 && h2 == 0 {
+        h2 = 1;
+    }
+    (h1, h2)
+}
 
+#[cfg(unix)]
+#[inline]
+fn stat_identity(meta: &Metadata, _path: &Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+#[inline]
+fn stat_identity(meta: &Metadata, path: &Path) -> (u64, u64) {
+    if meta.file_type().is_dir() {
+        canonical_path_id(path)
+    } else {
+        (0u64, 0u64)
+    }
+}
+
+#[inline]
+fn metadata_to_stat(meta: &Metadata, path: &Path) -> StatInfo {
+    let (dev, ino) = stat_identity(meta, path);
     StatInfo {
         dev,
         ino,
@@ -229,7 +261,7 @@ impl OsDirReader for PortableDirReader {
         } else {
             fs::symlink_metadata(&full_path).ok()?
         };
-        Some(metadata_to_stat(&meta))
+        Some(metadata_to_stat(&meta, &full_path))
     }
 
     fn stat_open_dir(&self, handle: DirHandle) -> Option<StatInfo> {
@@ -238,7 +270,7 @@ impl OsDirReader for PortableDirReader {
             tbl.get(handle)?.path.clone()
         };
         let meta = fs::metadata(&path).ok()?;
-        Some(metadata_to_stat(&meta))
+        Some(metadata_to_stat(&meta, &path))
     }
 
     fn recommended_walker_threads(&self) -> usize {

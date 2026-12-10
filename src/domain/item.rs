@@ -54,17 +54,25 @@ pub enum DirEntryKind {
 }
 
 /// Result of matching a single item without position traceback (fast path).
+///
+/// `match_begin`, `match_min_end`, `match_end`, `sort_len`, and `pathname_base_start` are all
+/// measured in Unicode scalar (rune) indices of the matched view (identical to bytes for ASCII).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct ScoredItem {
     pub score: i32,
+    /// Minimum match start across positive terms (`--tiebreak=pathname`).
     pub match_begin: u32,
+    /// Minimum match end across positive terms (`--tiebreak=begin`, matching `fzf`'s `minEnd`).
+    pub match_min_end: u32,
+    /// Maximum match end across positive terms (`--tiebreak=end`).
     pub match_end: u32,
     /// Raw byte length of the item inside the corpus slab.
     pub item_len: u32,
     /// Trimmed Unicode character length (exact `fzf --tiebreak=length` metric).
     pub sort_len: u32,
-    pub pathname_len: u32,
+    /// Rune index where the basename begins after the last `/` in the matched view (`0` if no `/`).
+    pub pathname_base_start: u32,
     pub item_index: u32,
     pub slab_id: u32,
     pub offset: u32,
@@ -92,12 +100,28 @@ pub struct MatchTrace {
     pub positions: Vec<usize>,
 }
 
-/// Match score and byte span returned by term matching.
+/// Match score and rune span returned by term/plan matching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TermMatch {
     pub score: i32,
     pub begin: u32,
     pub end: u32,
+    /// Minimum match end across positive terms (equals `end` for single-term matches).
+    pub min_end: u32,
+}
+
+impl TermMatch {
+    pub const ZERO: Self = Self::single(0, 0, 0);
+
+    #[inline]
+    pub const fn single(score: i32, begin: u32, end: u32) -> Self {
+        Self {
+            score,
+            begin,
+            end,
+            min_end: end,
+        }
+    }
 }
 
 /// Compact 16-byte match for single-slab length tiebreak.

@@ -158,10 +158,11 @@ fn bucket_ranker_adversarial_unsorted_pure_negation_and_long_lines() {
         items.push(ScoredItem {
             score: 50 + (i % 5) as i32,
             match_begin: 0,
+            match_min_end: 2,
             match_end: 2,
             item_len: 10 + (i % 7),
             sort_len: 10 + (i % 7),
-            pathname_len: 5,
+            pathname_base_start: 5 + (i % 7),
             item_index: 5999 - i, // reverse index order
             slab_id: 0,
             offset: i,
@@ -178,10 +179,11 @@ fn bucket_ranker_adversarial_unsorted_pure_negation_and_long_lines() {
         neg_items.push(ScoredItem {
             score: 0,
             match_begin: 0,
+            match_min_end: 0,
             match_end: 0,
             item_len: 500 - (i % 300),
             sort_len: 500 - (i % 300),
-            pathname_len: 10,
+            pathname_base_start: 490 - (i % 300),
             item_index: i,
             slab_id: 0,
             offset: i,
@@ -198,10 +200,11 @@ fn bucket_ranker_adversarial_unsorted_pure_negation_and_long_lines() {
         long_items.push(ScoredItem {
             score: 40 + (i % 3) as i32,
             match_begin: 0,
+            match_min_end: 1,
             match_end: 1,
             item_len: sl,
             sort_len: sl,
-            pathname_len: 10,
+            pathname_base_start: sl.saturating_sub(10),
             item_index: i,
             slab_id: 0,
             offset: i,
@@ -1019,7 +1022,7 @@ a3\n";
 #[test]
 fn interactive_preview_bind_expect_header_tac_and_inline_height() {
     use fzp::cli::parse_args;
-    use fzp::domain::ScreenMode;
+    use fzp::domain::{HeightSpec, ScreenMode};
     use fzp::ports::{KeyCode, PreviewSnapshot, TermEvent};
     use fzp::process::{MockActionExecutor, MockPreviewRunner, RecordedAction};
 
@@ -1101,11 +1104,12 @@ fn interactive_preview_bind_expect_header_tac_and_inline_height() {
     assert_eq!(
         tty.screen_mode,
         ScreenMode::Inline {
-            max_rows: 10,
+            height: HeightSpec::Percent(50),
+            min_height: 4,
             min_rows: 4,
-            adaptive: false,
         }
     );
+    assert_eq!(tty.screen_mode.resolved_max_rows(20), 10);
     assert_eq!(tty.suspend_count, 1);
     assert_eq!(tty.resume_count, 1);
 
@@ -1159,6 +1163,9 @@ fn interactive_streaming_pipe_via_spawn_reader_stream() {
     let data = b"first/alpha.rs\nsecond/beta.rs\nthird/main.rs\n".to_vec();
     let cancel = Arc::new(AtomicBool::new(false));
     let (rx, handle) = spawn_reader_stream(Cursor::new(data), b'\n', Arc::clone(&cancel));
+    // Wait for the 3-line cursor stream to enqueue its batch into the bounded channel so
+    // zero-latency mock key events do not race ahead of OS thread startup.
+    handle.join().expect("reader stream thread panicked");
 
     let mut ctrl = InteractiveController::new(
         Arc::new(FzfQueryCompiler),
@@ -1185,7 +1192,6 @@ fn interactive_streaming_pipe_via_spawn_reader_stream() {
             &InteractiveConfig::default(),
         )
         .unwrap();
-    handle.join().expect("reader stream thread panicked");
 
     assert_eq!(
         outcome,

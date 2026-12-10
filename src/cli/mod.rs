@@ -4,35 +4,48 @@ pub mod args;
 pub mod bind_parse;
 pub mod env_opts;
 
-pub use args::{parse_args, print_help, print_version, CliOptions, VERSION};
+#[cfg(test)]
+mod args_tests;
+#[cfg(test)]
+mod bind_parse_tests;
+
+pub use args::{parse_args, parse_args_with_env, print_help, print_version, CliOptions, VERSION};
 
 use std::io::{self, Write};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 use crate::domain::QueryPlan;
 use crate::ingest::{spawn_stdin_stream, BufferedStdoutSink, CorpusArena};
 use crate::matcher::{AutomatonPrefixPruner, FzfQueryCompiler, FzfV2Evaluator};
-use crate::pipeline::{FilterPipeline, InteractiveController, InteractiveOutcome, PrunerFactory};
-use crate::ports::{ActionExecutor, PrefixPruner};
-use crate::process::{AsyncPreviewRunner, PosixActionExecutor};
+use crate::pipeline::{
+    FilterPipeline, FilterStats, InteractiveController, InteractiveOutcome, PrunerFactory,
+};
+use crate::ports::{ActionExecutor, PrefixPruner, ResultSink, TerminalBackend};
+use crate::process::{
+    kill_process_group, set_new_process_group, shell_command, AsyncPreviewRunner,
+    PosixActionExecutor,
+};
 use crate::ranker::{BucketRanker, TopKRanker};
 use crate::shell;
 use crate::tui::{stdin_is_tty, RawTtyBackend};
 use crate::walker::{default_os_dir_reader, ParallelWalker};
 
+const WALKER_CHANNEL_CAPACITY: usize = 16;
+
 /// Parses env defaults + argv, dispatches filter or interactive mode, and returns the exit code.
 pub fn run_from_env() -> i32 {
-    let mut args = match env_opts::read_default_opts() {
+    let env_args = match env_opts::read_default_opts() {
         Ok(v) => v,
         Err(msg) => {
             eprintln!("fzp: {}", msg);
             return 2;
         }
     };
-    args.extend(std::env::args().skip(1));
 
-    let opts = match parse_args(&args) {
+    let opts = match parse_args_with_env(&env_args, std::env::args().skip(1)) {
         Ok(o) => o,
         Err(msg) => {
             eprintln!("fzp: {}", msg);
@@ -59,8 +72,20 @@ pub fn run_from_env() -> i32 {
     let pruner_factory: PrunerFactory =
         Arc::new(|plan| Arc::new(AutomatonPrefixPruner::new(plan)) as Arc<dyn PrefixPruner>);
 
-    // Walk the filesystem when --walker-root is given or stdin is a TTY; otherwise read stdin.
+    // Walk the filesystem (or run `FZP_DEFAULT_COMMAND`) when `--walker-root` was passed on
+    // CLI argv or stdin is a TTY; otherwise read piped/redirected stdin.
     let use_walker = opts.explicit_walker_root || stdin_is_tty();
+    let default_cmd = if use_walker && !opts.explicit_walker_root {
+        match env_opts::read_default_command() {
+            Ok(cmd) => cmd,
+            Err(msg) => {
+                eprintln!("fzp: {}", msg);
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
 
     if let Some(ref query) = opts.filter {
         let ranker = Arc::new(BucketRanker);
@@ -69,15 +94,19 @@ pub fn run_from_env() -> i32 {
         let mut sink = BufferedStdoutSink::new(stdout.lock());
 
         let result = if use_walker {
-            // Live filesystem walk with prefix pruning -> score -> rank -> emit.
-            pipeline.filter_filesystem(
-                os_reader,
-                &opts.walker,
-                query,
-                &opts.search,
-                opts.explicit_tiebreak,
-                &mut sink,
-            )
+            if let Some(ref cmd) = default_cmd {
+                run_filter_default_command(&pipeline, cmd, query, &opts, &mut sink)
+            } else {
+                // Live filesystem walk with prefix pruning -> score -> rank -> emit.
+                pipeline.filter_filesystem(
+                    os_reader,
+                    &opts.walker,
+                    query,
+                    &opts.search,
+                    opts.explicit_tiebreak,
+                    &mut sink,
+                )
+            }
         } else if let Some(arena) = CorpusArena::try_mmap_stdin() {
             // Seekable regular-file stdin via MAP_SHARED mmap -> parallel scan -> rank -> emit.
             pipeline.filter_corpus(
@@ -124,24 +153,10 @@ pub fn run_from_env() -> i32 {
         controller = controller.with_preview_runner(Box::new(AsyncPreviewRunner::new()));
     }
 
-    let default_cmd = if use_walker && !opts.explicit_walker_root {
-        match env_opts::read_default_command() {
-            Ok(cmd) => cmd,
-            Err(msg) => {
-                eprintln!("fzp: {}", msg);
-                return 2;
-            }
-        }
-    } else {
-        None
-    };
-
-    let mut tty = match RawTtyBackend::open() {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("fzp: failed to open /dev/tty: {}", e);
-            return 2;
-        }
+    let open_tty = || -> io::Result<Box<dyn TerminalBackend>> {
+        RawTtyBackend::open()
+            .map(|t| Box::new(t) as Box<dyn TerminalBackend>)
+            .map_err(|e| io::Error::new(e.kind(), format!("failed to open /dev/tty: {e}")))
     };
 
     let outcome = if use_walker {
@@ -149,13 +164,21 @@ pub fn run_from_env() -> i32 {
             let cancel = Arc::new(AtomicBool::new(false));
             match executor.spawn_reload(&cmd, opts.search.delimiter, Arc::clone(&cancel)) {
                 Ok(rx) => {
-                    controller.run_streaming(&mut tty, rx, cancel, &opts.search, &opts.interactive)
+                    let res = controller.run_streaming_lazy(
+                        open_tty,
+                        rx,
+                        Arc::clone(&cancel),
+                        &opts.search,
+                        &opts.interactive,
+                    );
+                    cancel.store(true, Ordering::Release);
+                    res
                 }
                 Err(e) => Err(e),
             }
         } else {
-            // Stream walked batches from a background ParallelWalker into the TUI event loop.
-            let (tx, rx) = mpsc::channel();
+            // Stream walked batches over a bounded channel from a background ParallelWalker.
+            let (tx, rx) = mpsc::sync_channel(WALKER_CHANNEL_CAPACITY);
             let cancel = Arc::new(AtomicBool::new(false));
             let cancel_bg = Arc::clone(&cancel);
             let walker_cfg = opts.walker.clone();
@@ -169,27 +192,56 @@ pub fn run_from_env() -> i32 {
                     forward: true,
                 };
                 let noop_pruner = AutomatonPrefixPruner::new(&empty_plan);
-                walker.walk_streaming(&walker_cfg, &noop_pruner, &cancel_bg, 2048, |batch| {
-                    if tx.send(batch).is_err() {
-                        cancel_bg.store(true, Ordering::Relaxed);
+                walker.walk_streaming(&walker_cfg, &noop_pruner, &cancel_bg, 2048, |mut batch| {
+                    loop {
+                        if cancel_bg.load(Ordering::Acquire) {
+                            return;
+                        }
+                        match tx.try_send(batch) {
+                            Ok(()) => return,
+                            Err(mpsc::TrySendError::Full(b)) => {
+                                batch = b;
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(mpsc::TrySendError::Disconnected(_)) => {
+                                cancel_bg.store(true, Ordering::Release);
+                                return;
+                            }
+                        }
                     }
                 });
             });
 
-            let res =
-                controller.run_streaming(&mut tty, rx, cancel, &opts.search, &opts.interactive);
-            let _ = bg_handle.join();
+            let res = controller.run_streaming_lazy(
+                open_tty,
+                rx,
+                Arc::clone(&cancel),
+                &opts.search,
+                &opts.interactive,
+            );
+            cancel.store(true, Ordering::Release);
+            // Detach the walker thread so exit is never blocked by slow filesystems.
+            drop(bg_handle);
             res
         }
     } else {
         // Stream piped or redirected stdin live into the TUI without blocking to EOF.
         let cancel = Arc::new(AtomicBool::new(false));
         let (rx, bg_handle) = spawn_stdin_stream(opts.search.delimiter, Arc::clone(&cancel));
-        let res = controller.run_streaming(&mut tty, rx, cancel, &opts.search, &opts.interactive);
+        let res = controller.run_streaming_lazy(
+            open_tty,
+            rx,
+            Arc::clone(&cancel),
+            &opts.search,
+            &opts.interactive,
+        );
+        cancel.store(true, Ordering::Release);
         // Detach the stdin reader thread on exit so slow or infinite producers cannot delay exit.
         drop(bg_handle);
         res
     };
+
+    executor.cancel_reloads();
 
     let out_delim = opts.search.output_delimiter;
     let expect_active = !opts.interactive.expect.is_empty();
@@ -238,6 +290,44 @@ pub fn run_from_env() -> i32 {
             2
         }
     }
+}
+
+fn run_filter_default_command(
+    pipeline: &FilterPipeline,
+    cmd: &str,
+    query: &str,
+    opts: &CliOptions,
+    sink: &mut dyn ResultSink,
+) -> io::Result<FilterStats> {
+    let mut command = shell_command(cmd);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    set_new_process_group(&mut command);
+
+    let mut child = command.spawn()?;
+    let pid = child.id();
+    let stdout = child.stdout.take().ok_or_else(|| {
+        kill_process_group(pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        io::Error::other("default command stdout pipe missing")
+    })?;
+
+    let res = pipeline.filter_reader_streaming(
+        stdout,
+        query,
+        &opts.search,
+        opts.explicit_tiebreak,
+        sink,
+    );
+    if res.is_err() {
+        kill_process_group(pid);
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    res
 }
 
 fn write_interactive_output(

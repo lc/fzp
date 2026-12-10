@@ -13,6 +13,7 @@ mod scoring;
 pub mod simd;
 pub mod smith_waterman;
 pub mod unicode;
+mod unicode_table;
 
 pub use prefix_pruner::AutomatonPrefixPruner;
 pub use query::FzfQueryCompiler;

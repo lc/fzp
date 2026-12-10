@@ -10,9 +10,8 @@ use crate::ingest::spawn_reader_stream;
 #[cfg(unix)]
 use crate::ports::{ActionExecutor, PreviewRequest, PreviewRunner, PreviewSnapshot};
 #[cfg(unix)]
-use crate::process::{
-    AsyncPreviewRunner, PosixActionExecutor, MAX_PREVIEW_BYTES, MAX_PREVIEW_LINES,
-};
+use crate::process::{AsyncPreviewRunner, PosixActionExecutor, MAX_PREVIEW_LINES};
+use crate::process::MAX_PREVIEW_BYTES;
 
 #[cfg(unix)]
 fn wait_for_final_snapshot(
@@ -407,4 +406,231 @@ fn stream_reader_honors_early_cancel_under_backpressure() {
         "reader stream cancel took {:?}, expected < 300ms",
         start.elapsed()
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_process_group_concurrent_kill_and_reap_clears_pgid_before_return() {
+    use crate::process::{
+        set_new_process_group, shell_command, ManagedProcessGroup, ProcessGroupRegistry,
+    };
+
+    // Short-lived children: hammer concurrent `kill()` while `reap()` runs to verify
+    // mutex serialization clears `active_pgid` without deadlock or post-reap state leak.
+    for _ in 0..25 {
+        let mut cmd = shell_command("exit 0");
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        set_new_process_group(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id();
+        let group = Arc::new(ManagedProcessGroup::new(pid));
+        assert_eq!(group.active_pgid(), Some(pid));
+
+        let killer_group = Arc::clone(&group);
+        let killer = thread::spawn(move || {
+            killer_group.kill();
+        });
+        group.reap(&mut child, false, || false);
+        assert_eq!(group.active_pgid(), None);
+        killer.join().unwrap();
+        // Calling `kill()` after reap must be a no-op with `active_pgid == None`.
+        group.kill();
+        assert_eq!(group.active_pgid(), None);
+    }
+
+    // Long-running child tracked in `ProcessGroupRegistry`: concurrent `kill_all()`
+    // must wake `reap()` immediately, terminate the group, and allow clean unregistration.
+    let registry = Arc::new(ProcessGroupRegistry::new());
+    let mut cmd = shell_command("sleep 10");
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    set_new_process_group(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
+    let group = registry.register(child.id());
+    assert_eq!(registry.active_count(), 1);
+    let killer_reg = Arc::clone(&registry);
+    let start = Instant::now();
+    let killer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        killer_reg.kill_all();
+    });
+    group.reap(&mut child, false, || false);
+    registry.unregister(&group);
+    killer.join().unwrap();
+    assert_eq!(group.active_pgid(), None);
+    assert_eq!(registry.active_count(), 0);
+    assert!(
+        start.elapsed() < Duration::from_millis(300),
+        "reap did not wake promptly after concurrent kill: {:?}",
+        start.elapsed()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn preview_runner_cancel_kills_child_that_closed_stdio_before_exiting() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let pid_file =
+        std::env::temp_dir().join(format!("fzp_prev_closed_io_{}_{}", std::process::id(), nanos));
+
+    let mut runner = AsyncPreviewRunner::new();
+    runner.submit(PreviewRequest {
+        generation: 1,
+        command: format!(
+            "echo $$ > '{}'; echo done; exec 1>&- 2>&-; exec sleep 10",
+            pid_file.display()
+        ),
+    });
+    let pid = wait_for_pid_file(&pid_file, Duration::from_secs(2));
+    // Give the shell a moment to close stdout/stderr and enter `reap`.
+    thread::sleep(Duration::from_millis(40));
+
+    let start = Instant::now();
+    runner.cancel();
+    wait_for_pid_exit(&pid, Duration::from_millis(500));
+    drop(runner);
+    assert!(
+        start.elapsed() < Duration::from_millis(400),
+        "cancel/drop took {:?} on closed-stdio child",
+        start.elapsed()
+    );
+
+    let _ = std::fs::remove_file(&pid_file);
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_executor_cancel_reloads_kills_descendant_process_trees() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let pid_file =
+        std::env::temp_dir().join(format!("fzp_reload_tree_{}_{}", std::process::id(), nanos));
+
+    let exec = PosixActionExecutor::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let rx = exec
+        .spawn_reload(
+            &format!(
+                "sleep 10 & child=$!; echo $child > '{}'; echo ready; wait $child",
+                pid_file.display()
+            ),
+            b'\n',
+            Arc::clone(&cancel),
+        )
+        .unwrap();
+
+    let first = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("should receive initial line before wait");
+    assert_eq!(collect_batch_items([first]), vec![b"ready".to_vec()]);
+    let descendant_pid = wait_for_pid_file(&pid_file, Duration::from_secs(2));
+
+    let start = Instant::now();
+    exec.cancel_reloads();
+    wait_for_pid_exit(&descendant_pid, Duration::from_millis(500));
+    for _ in rx {}
+    assert!(
+        start.elapsed() < Duration::from_millis(400),
+        "cancel_reloads took {:?}",
+        start.elapsed()
+    );
+
+    let _ = std::fs::remove_file(&pid_file);
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_executor_spawn_reload_kills_child_when_receiver_dropped() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let pid_file =
+        std::env::temp_dir().join(format!("fzp_reload_drop_{}_{}", std::process::id(), nanos));
+
+    let exec = PosixActionExecutor::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let rx = exec
+        .spawn_reload(
+            &format!(
+                "echo $$ > '{}'; while true; do echo line; done",
+                pid_file.display()
+            ),
+            b'\n',
+            cancel,
+        )
+        .unwrap();
+
+    let pid = wait_for_pid_file(&pid_file, Duration::from_secs(2));
+    let _ = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    drop(rx);
+    wait_for_pid_exit(&pid, Duration::from_millis(500));
+
+    let _ = std::fs::remove_file(&pid_file);
+}
+
+#[test]
+fn line_collector_handles_bare_cr_crlf_utf8_cap_errors_and_dirty_gating() {
+    use crate::process::preview::LineCollector;
+
+    // Progress-bar bare `\r` overwrites, CRLF across chunk boundaries, and trailing `\r`.
+    let mut lc = LineCollector::new();
+    assert!(lc.snapshot_if_dirty(1).is_none());
+    lc.push_chunk(b"10%\r50%\r100%\nhello\r");
+    let snap = lc.snapshot_if_dirty(1).expect("dirty after chunk");
+    assert_eq!(snap.lines, vec![b"100%".to_vec(), b"hello".to_vec()]);
+    assert!(
+        lc.snapshot_if_dirty(1).is_none(),
+        "must not re-snapshot when no new bytes arrived"
+    );
+
+    // Split `\r\n`: `\n` completes `"hello"` rather than wiping it.
+    lc.push_chunk(b"\nkeep\r");
+    // Split bare `\r` followed by replacement text: wipes `"keep"`.
+    lc.push_chunk(b"overwritten\ndone\r");
+    let final_snap = lc.finish(1);
+    assert_eq!(
+        final_snap.lines,
+        vec![
+            b"100%".to_vec(),
+            b"hello".to_vec(),
+            b"overwritten".to_vec(),
+            b"done".to_vec(),
+        ]
+    );
+
+    // UTF-8 boundary cap: splitting a 4-byte emoji right at `MAX_PREVIEW_BYTES` walks back
+    // to a valid UTF-8 boundary instead of leaving truncated bytes.
+    let mut utf8_lc = LineCollector::new();
+    let prefix = vec![b'a'; MAX_PREVIEW_BYTES - 2];
+    utf8_lc.push_chunk(&prefix);
+    utf8_lc.push_chunk("🦀tail".as_bytes());
+    assert!(utf8_lc.is_capped());
+    // Error lines must still append after reaching the byte cap.
+    utf8_lc.push_error_line(b"preview read error: io".to_vec());
+    let utf8_snap = utf8_lc.finish(2);
+    assert_eq!(utf8_snap.lines.len(), 2);
+    assert!(std::str::from_utf8(&utf8_snap.lines[0]).is_ok());
+    assert_eq!(utf8_snap.lines[0].len(), MAX_PREVIEW_BYTES - 2);
+    assert_eq!(utf8_snap.lines[1], b"preview read error: io");
+
+    // Cross-chunk multi-byte UTF-8 split across the cap boundary.
+    let mut split_lc = LineCollector::new();
+    let base = vec![b'x'; MAX_PREVIEW_BYTES - 2];
+    let emoji = "🦀".as_bytes();
+    split_lc.push_chunk(&base);
+    split_lc.push_chunk(&emoji[..1]);
+    split_lc.push_chunk(&emoji[1..]);
+    assert!(split_lc.is_capped());
+    let split_snap = split_lc.finish(3);
+    assert!(std::str::from_utf8(&split_snap.lines[0]).is_ok());
+    assert_eq!(split_snap.lines[0].len(), MAX_PREVIEW_BYTES - 2);
 }

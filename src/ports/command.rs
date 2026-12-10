@@ -50,4 +50,7 @@ pub trait ActionExecutor: Send + Sync {
         delimiter: u8,
         cancel: Arc<AtomicBool>,
     ) -> io::Result<mpsc::Receiver<WalkedBatch>>;
+
+    /// Synchronously terminates any active process groups started via `spawn_reload`.
+    fn cancel_reloads(&self) {}
 }

@@ -279,17 +279,13 @@ fn run_rolling_i16<B: BeginSlot, const WITH_SPAN: bool>(
     }
 
     Some(if WITH_SPAN {
-        TermMatch {
-            score: max_score as i32,
-            begin: best_begin_slot.decode(sidx).min(u32::MAX as usize) as u32,
-            end: (sidx + max_score_pos + 1).min(u32::MAX as usize) as u32,
-        }
+        TermMatch::single(
+            max_score as i32,
+            best_begin_slot.decode(sidx).min(u32::MAX as usize) as u32,
+            (sidx + max_score_pos + 1).min(u32::MAX as usize) as u32,
+        )
     } else {
-        TermMatch {
-            score: max_score as i32,
-            begin: 0,
-            end: 0,
-        }
+        TermMatch::single(max_score as i32, 0, 0)
     })
 }
 

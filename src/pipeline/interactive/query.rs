@@ -52,6 +52,64 @@ pub(super) fn index_static_corpus(
     (spans, header_lines)
 }
 
+/// Appends a single streamed batch into `state` (extracting `--header-lines` first).
+/// Returns `true` if any matchable item spans were appended.
+fn push_walked_batch_into_state(
+    state: &mut SessionState,
+    mut batch: WalkedBatch,
+    ctx: &SessionCtx<'_>,
+) -> bool {
+    if extract_header_lines(
+        &mut batch,
+        &mut state.header_lines,
+        ctx.search_cfg.header_lines,
+    ) {
+        state.dirty = true;
+    }
+    if batch.spans.is_empty() {
+        return false;
+    }
+    let mut new_spans = state.arena.push_walked_batch(batch, &mut state.next_seq);
+    if ctx.search_cfg.tac {
+        for sp in &mut new_spans {
+            sp.index = u32::MAX - sp.index;
+        }
+    }
+    state.all_spans.extend(new_spans);
+    true
+}
+
+/// Incrementally scores newly appended spans `&state.all_spans[state.indexed_up_to..]`
+/// against `state.current_plan`.
+fn score_unindexed_tail(
+    state: &mut SessionState,
+    ctx: &SessionCtx<'_>,
+    evaluator: &dyn PlanEvaluator,
+) {
+    let new_slice = &state.all_spans[state.indexed_up_to..];
+    if new_slice.is_empty() {
+        return;
+    }
+    if state.current_plan.is_empty() {
+        for &sp in new_slice {
+            state.matches.push(unscored_item(sp));
+        }
+    } else {
+        let new_matches = score_spans_for_interactive(
+            &state.arena,
+            new_slice,
+            &state.current_plan,
+            ctx,
+            evaluator,
+        );
+        state.matches.extend(new_matches);
+    }
+    state.indexed_up_to = state.all_spans.len();
+    state.ranked_prefix = 0;
+    state.dirty = true;
+    state.need_result_events = true;
+}
+
 /// Drains up to 32 available background batches without blocking the UI loop,
 /// appending new items and incrementally scoring them against `state.current_plan`.
 /// Returns `true` if the stream disconnected during this drain.
@@ -64,69 +122,73 @@ pub(super) fn drain_stream_batches(
         return false;
     }
 
+    let Some(receiver) = state.rx.take() else {
+        return false;
+    };
+
     let mut stream_just_finished = false;
     let mut got_new = false;
-    if let Some(ref receiver) = state.rx {
-        for _ in 0..32 {
-            match receiver.try_recv() {
-                Ok(mut batch) => {
-                    if extract_header_lines(
-                        &mut batch,
-                        &mut state.header_lines,
-                        ctx.search_cfg.header_lines,
-                    ) {
-                        state.dirty = true;
-                    }
-                    if !batch.spans.is_empty() {
-                        let mut new_spans = state
-                            .arena
-                            .push_walked_batch(batch, &mut state.next_seq);
-                        if ctx.search_cfg.tac {
-                            for sp in &mut new_spans {
-                                sp.index = u32::MAX - sp.index;
-                            }
-                        }
-                        state.all_spans.extend(new_spans);
-                        got_new = true;
-                    }
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    state.stream_done = true;
-                    stream_just_finished = true;
-                    state.dirty = true;
-                    break;
+    for _ in 0..32 {
+        match receiver.try_recv() {
+            Ok(batch) => {
+                if push_walked_batch_into_state(state, batch, ctx) {
+                    got_new = true;
                 }
             }
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                state.stream_done = true;
+                stream_just_finished = true;
+                state.dirty = true;
+                state.need_result_events = true;
+                break;
+            }
         }
-        if stream_just_finished {
-            state.rx = None;
-        }
+    }
+    if !stream_just_finished {
+        state.rx = Some(receiver);
     }
 
     if got_new {
-        let new_slice = &state.all_spans[state.indexed_up_to..];
-        if state.current_plan.is_empty() {
-            for &sp in new_slice {
-                state.matches.push(unscored_item(sp));
-            }
-        } else {
-            let new_matches = score_spans_for_interactive(
-                &state.arena,
-                new_slice,
-                &state.current_plan,
-                ctx,
-                evaluator,
-            );
-            state.matches.extend(new_matches);
-        }
-        state.indexed_up_to = state.all_spans.len();
-        state.ranked_prefix = 0;
-        state.dirty = true;
-        state.need_result_events = true;
+        score_unindexed_tail(state, ctx, evaluator);
     }
 
     stream_just_finished
+}
+
+/// Blocking pre-drain used before opening/entering the interactive TUI when `-1`/`-0`
+/// auto-exit is armed. Stops immediately once enough matches arrive to preclude auto-exit
+/// or when the input stream reaches EOF.
+pub(super) fn pre_drain_for_auto_exit(
+    state: &mut SessionState,
+    ctx: &SessionCtx<'_>,
+    evaluator: &dyn PlanEvaluator,
+) {
+    if !state.auto_exit_armed || state.stream_done {
+        return;
+    }
+    let Some(receiver) = state.rx.take() else {
+        return;
+    };
+
+    let stop_threshold = if ctx.ui_cfg.select_1 { 2 } else { 1 };
+    while state.matches.len() < stop_threshold {
+        match receiver.recv() {
+            Ok(batch) => {
+                if push_walked_batch_into_state(state, batch, ctx) {
+                    score_unindexed_tail(state, ctx, evaluator);
+                }
+            }
+            Err(_) => {
+                state.stream_done = true;
+                state.dirty = true;
+                state.need_result_events = true;
+                return;
+            }
+        }
+    }
+
+    state.rx = Some(receiver);
 }
 
 /// Drains up to `max_headers - header_lines.len()` leading lines from `batch`.
@@ -183,10 +245,11 @@ fn unscored_item(sp: ItemSpan) -> ScoredItem {
     ScoredItem {
         score: 0,
         match_begin: 0,
+        match_min_end: 0,
         match_end: 0,
         item_len: sp.len,
         sort_len: sp.len,
-        pathname_len: 0,
+        pathname_base_start: 0,
         item_index: sp.index,
         slab_id: sp.slab_id,
         offset: sp.offset,
@@ -194,13 +257,18 @@ fn unscored_item(sp: ItemSpan) -> ScoredItem {
 }
 
 pub(super) fn clamp_viewport(state: &mut SessionState, list_rows: usize) {
+    let rows = list_rows.max(1);
     if state.cursor_pos >= state.matches.len() {
         state.cursor_pos = state.matches.len().saturating_sub(1);
     }
+    let max_scroll = state.matches.len().saturating_sub(rows);
+    if state.scroll_offset > max_scroll {
+        state.scroll_offset = max_scroll;
+    }
     if state.cursor_pos < state.scroll_offset {
         state.scroll_offset = state.cursor_pos;
-    } else if state.cursor_pos >= state.scroll_offset + list_rows {
-        state.scroll_offset = state.cursor_pos + 1 - list_rows;
+    } else if state.cursor_pos >= state.scroll_offset.saturating_add(rows) {
+        state.scroll_offset = state.cursor_pos + 1 - rows;
     }
 }
 
@@ -222,22 +290,30 @@ pub(super) fn ensure_ranked_at(
     }
 }
 
-/// Lazily ranks enough of the prefix to cover the visible viewport plus one page.
+/// Lazily ranks enough of the prefix to cover the visible viewport plus one page,
+/// marking `state.dirty` whenever ranking advances into the visible viewport.
 pub(super) fn ensure_viewport_ranked(
     state: &mut SessionState,
     list_rows: usize,
     ranker: &dyn ResultRanker,
     ctx: &SessionCtx<'_>,
 ) {
-    let needed_rank = (state.scroll_offset + list_rows).min(state.matches.len());
+    let needed_rank = state
+        .scroll_offset
+        .saturating_add(list_rows)
+        .min(state.matches.len());
     if needed_rank > state.ranked_prefix && !state.matches.is_empty() {
-        let target_k = (needed_rank + list_rows).min(state.matches.len());
+        let prev_prefix = state.ranked_prefix;
+        let target_k = needed_rank.saturating_add(list_rows).min(state.matches.len());
         state.ranked_prefix = ranker.rank_top_k(
             &mut state.matches,
             target_k,
             &ctx.tiebreaks,
             ctx.search_cfg.sort,
         );
+        if state.ranked_prefix > prev_prefix {
+            state.dirty = true;
+        }
     }
 }
 
@@ -351,7 +427,10 @@ pub(super) fn recompute_matches(
 
     if let Some(prev) = state.prev_plan.as_ref() {
         let rel = compiler.refinement_relation(prev, &state.current_plan);
-        if rel == RefinementRelation::Equivalent && state.indexed_up_to == state.all_spans.len() {
+        if rel == RefinementRelation::Equivalent
+            && prev == &state.current_plan
+            && state.indexed_up_to == state.all_spans.len()
+        {
             *cache_hits += 1;
             state.ranked_prefix = 0;
             return;
@@ -450,23 +529,32 @@ pub(super) fn handle_query_edit_key(key: KeyCode, state: &mut SessionState) -> b
             }
             false
         }
-        KeyCode::CtrlW => {
-            if state.cursor_byte > 0 {
-                let mut cut = state.cursor_byte;
-                while cut > 0 && state.query.as_bytes()[cut - 1].is_ascii_whitespace() {
-                    cut -= 1;
-                }
-                while cut > 0 && !state.query.as_bytes()[cut - 1].is_ascii_whitespace() {
-                    cut -= 1;
-                }
-                state.query.drain(cut..state.cursor_byte);
-                state.cursor_byte = cut;
-                return true;
-            }
-            false
-        }
+        KeyCode::CtrlW | KeyCode::AltBackspace => delete_word_backward(state),
         _ => false,
     }
+}
+
+fn delete_word_backward(state: &mut SessionState) -> bool {
+    if state.cursor_byte == 0 {
+        return false;
+    }
+    let prefix = &state.query[..state.cursor_byte];
+    let mut cut = state.cursor_byte;
+    let mut in_word = false;
+    for (idx, ch) in prefix.char_indices().rev() {
+        if ch.is_whitespace() {
+            if in_word {
+                break;
+            }
+            cut = idx;
+        } else {
+            in_word = true;
+            cut = idx;
+        }
+    }
+    state.query.drain(cut..state.cursor_byte);
+    state.cursor_byte = cut;
+    true
 }
 
 fn prev_char_boundary(s: &str, idx: usize) -> usize {

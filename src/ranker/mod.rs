@@ -35,9 +35,8 @@ use crate::domain::{ScoredItem, TiebreakCriterion};
 /// - If the match starts before the last `/`, returns `u32::MAX` (all directory matches tie).
 #[inline]
 pub fn pathname_tiebreak_key(item: &ScoredItem) -> u32 {
-    let base_start = item.item_len.saturating_sub(item.pathname_len);
-    if item.match_begin >= base_start {
-        item.match_begin - base_start
+    if item.match_begin >= item.pathname_base_start {
+        item.match_begin - item.pathname_base_start
     } else {
         u32::MAX
     }
@@ -67,9 +66,7 @@ pub fn compare_tiebreaks_only(
             TiebreakCriterion::Pathname => {
                 pathname_tiebreak_key(a).cmp(&pathname_tiebreak_key(b))
             }
-            // Exact `fzf --tiebreak=begin` (`result.go`): compares `match_end`
-            // (`minEnd - whitePrefixLen`).
-            TiebreakCriterion::Begin => a.match_end.cmp(&b.match_end),
+            TiebreakCriterion::Begin => a.match_min_end.cmp(&b.match_min_end),
             // Exact `fzf --tiebreak=end`: prefer higher `match_end / (sort_len - match_end + 1)`,
             // computed via overflow-free `u64` cross-multiplication.
             TiebreakCriterion::End => {
@@ -142,18 +139,20 @@ mod tests {
     fn mk(
         score: i32,
         begin: u32,
+        min_end: u32,
         end: u32,
         item_len: u32,
-        pathname_len: u32,
+        pathname_base_start: u32,
         item_index: u32,
     ) -> ScoredItem {
         ScoredItem {
             score,
             match_begin: begin,
+            match_min_end: min_end,
             match_end: end,
             item_len,
             sort_len: item_len,
-            pathname_len,
+            pathname_base_start,
             item_index,
             slab_id: 0,
             offset: 0,
@@ -163,17 +162,17 @@ mod tests {
     #[test]
     fn tiebreak_semantics_match_fzf() {
         // Score always dominates.
-        let hi = mk(100, 10, 15, 50, 10, 5);
-        let lo = mk(90, 0, 3, 3, 3, 0);
+        let hi = mk(100, 10, 15, 15, 50, 40, 5);
+        let lo = mk(90, 0, 3, 3, 3, 0, 0);
         assert_eq!(
             compare_scored_items(&hi, &lo, &[TiebreakCriterion::Length]),
             Ordering::Less
         );
 
         // Pathname: basename match beats dir match; earlier offset in basename beats later offset.
-        let base_0 = mk(50, 4, 7, 10, 6, 3); // base_start = 4 -> key = 0
-        let base_2 = mk(50, 6, 9, 10, 6, 2); // base_start = 4 -> key = 2
-        let in_dir = mk(50, 1, 4, 10, 4, 1); // base_start = 6 -> key = MAX
+        let base_0 = mk(50, 4, 7, 7, 10, 4, 3); // key = 0
+        let base_2 = mk(50, 6, 9, 9, 10, 4, 2); // key = 2
+        let in_dir = mk(50, 1, 4, 4, 10, 6, 1); // key = MAX
         assert_eq!(
             compare_scored_items(&base_0, &base_2, &[TiebreakCriterion::Pathname]),
             Ordering::Less
@@ -183,17 +182,31 @@ mod tests {
             Ordering::Less
         );
 
+        // Pathname with expanded --with-nth view where pathname_base_start > item_len.
+        let expanded_base_2 = mk(50, 22, 25, 25, 10, 20, 0); // key = 2
+        let short_base_1 = mk(50, 3, 6, 6, 6, 2, 1); // key = 1
+        assert_eq!(pathname_tiebreak_key(&expanded_base_2), 2);
+        assert_eq!(pathname_tiebreak_key(&short_base_1), 1);
+        assert_eq!(
+            compare_scored_items(&short_base_1, &expanded_base_2, &[TiebreakCriterion::Pathname]),
+            Ordering::Less
+        );
+
         // End: higher match_end / (sort_len - match_end + 1) comes first.
-        let near_end = mk(50, 5, 7, 8, 8, 2); // tail = 1
-        let far_end = mk(50, 1, 3, 8, 8, 1); // tail = 5
+        let near_end = mk(50, 5, 7, 7, 8, 0, 2); // tail = 1
+        let far_end = mk(50, 1, 3, 3, 8, 0, 1); // tail = 5
         assert_eq!(
             compare_scored_items(&near_end, &far_end, &[TiebreakCriterion::End]),
             Ordering::Less
         );
 
-        // Begin: smaller match_end comes first (matching fzf's result.go).
+        // Begin compares `match_min_end` distinctly from both `match_begin` and `match_end`:
+        // `x bar xx fooooo` (begin=2, min_end=5, end=15) beats
+        // `fooooo xx bar x` (begin=0, min_end=6, end=13).
+        let smaller_min_end = mk(50, 2, 5, 15, 15, 0, 1);
+        let larger_min_end = mk(50, 0, 6, 13, 15, 0, 0);
         assert_eq!(
-            compare_scored_items(&far_end, &near_end, &[TiebreakCriterion::Begin]),
+            compare_scored_items(&smaller_min_end, &larger_min_end, &[TiebreakCriterion::Begin]),
             Ordering::Less
         );
     }

@@ -124,7 +124,6 @@ pub(super) fn run_rolling_dp<S: DpScore, C: DpConsec>(
     c_row: &mut [C],
     b_row: &mut [usize],
     cell_matches: impl Fn(usize, usize) -> bool,
-    map_pos: impl Fn(usize) -> usize,
 ) -> Option<TermMatch> {
     let mut ambig = false;
 
@@ -259,14 +258,17 @@ pub(super) fn run_rolling_dp<S: DpScore, C: DpConsec>(
         return None;
     }
 
-    Some(TermMatch {
-        score: max_score.to_i32(),
-        begin: map_pos(best_begin).min(u32::MAX as usize) as u32,
-        end: map_pos(sidx + max_score_pos + 1).min(u32::MAX as usize) as u32,
-    })
+    Some(TermMatch::single(
+        max_score.to_i32(),
+        best_begin.min(u32::MAX as usize) as u32,
+        (sidx + max_score_pos + 1).min(u32::MAX as usize) as u32,
+    ))
 }
 
 /// Full-matrix Smith-Waterman DP + exact `fzf v0.70.0` matrix backtrace (`algo.go:614-637`).
+///
+/// Returns `TermMatch::{begin, end}` in character (rune) indices while recording highlight
+/// positions through `map_trace_pos` (byte offsets on UTF-8, identity on ASCII).
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) fn run_matrix_dp<S: DpScore, C: DpConsec>(
@@ -281,7 +283,7 @@ pub(super) fn run_matrix_dp<S: DpScore, C: DpConsec>(
     c_mat: &mut [C],
     out_positions: Option<&mut Vec<usize>>,
     cell_matches: impl Fn(usize, usize) -> bool,
-    map_pos: impl Fn(usize) -> usize,
+    map_trace_pos: impl Fn(usize) -> usize,
 ) -> TermMatch {
     h_mat.fill(S::ZERO);
     c_mat.fill(C::ZERO);
@@ -389,14 +391,14 @@ pub(super) fn run_matrix_dp<S: DpScore, C: DpConsec>(
         sidx,
         max_score_pos,
         out_positions,
-        &map_pos,
+        &map_trace_pos,
     );
 
-    TermMatch {
-        score: max_score.to_i32(),
-        begin: begin.min(u32::MAX as usize) as u32,
-        end: map_pos(sidx + max_score_pos + 1).min(u32::MAX as usize) as u32,
-    }
+    TermMatch::single(
+        max_score.to_i32(),
+        begin.min(u32::MAX as usize) as u32,
+        (sidx + max_score_pos + 1).min(u32::MAX as usize) as u32,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -410,7 +412,7 @@ fn backtrace_loop<S: DpScore, C: DpConsec, const RECORD: bool>(
     sidx: usize,
     max_score_pos: usize,
     mut pos_vec: Option<&mut Vec<usize>>,
-    map_pos: &impl Fn(usize) -> usize,
+    map_trace_pos: &impl Fn(usize) -> usize,
 ) -> usize {
     let total = m * w;
     let mut i = m - 1;
@@ -433,14 +435,14 @@ fn backtrace_loop<S: DpScore, C: DpConsec, const RECORD: bool>(
             S::ZERO
         };
         if s > s1 && (s > s2 || (s == s2 && prefer_match)) {
-            let mapped = map_pos(sidx + col);
+            let char_idx = sidx + col;
             if RECORD {
                 if let Some(v) = pos_vec.as_deref_mut() {
-                    v.push(mapped);
+                    v.push(map_trace_pos(char_idx));
                 }
             }
             if i == 0 {
-                break mapped;
+                break char_idx;
             }
             i -= 1;
         }
@@ -468,7 +470,7 @@ fn backtrace_matrix<S: DpScore, C: DpConsec>(
     sidx: usize,
     max_score_pos: usize,
     out_positions: Option<&mut Vec<usize>>,
-    map_pos: &impl Fn(usize) -> usize,
+    map_trace_pos: &impl Fn(usize) -> usize,
 ) -> usize {
     if out_positions.is_some() {
         backtrace_loop::<S, C, true>(
@@ -480,7 +482,7 @@ fn backtrace_matrix<S: DpScore, C: DpConsec>(
             sidx,
             max_score_pos,
             out_positions,
-            map_pos,
+            map_trace_pos,
         )
     } else {
         backtrace_loop::<S, C, false>(
@@ -492,7 +494,7 @@ fn backtrace_matrix<S: DpScore, C: DpConsec>(
             sidx,
             max_score_pos,
             None,
-            map_pos,
+            map_trace_pos,
         )
     }
 }

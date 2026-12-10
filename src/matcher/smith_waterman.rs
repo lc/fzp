@@ -11,7 +11,8 @@ use crate::ports::{MatcherScratch, PlanEvaluator};
 use super::dp_ascii::fuzzy_match_v2_ascii;
 use super::dp_unicode::match_term_unicode;
 use super::exact::{
-    equal_match_ascii, exact_match_ascii, prefix_match_ascii, suffix_match_ascii, term_exists_ascii,
+    equal_match_ascii, exact_boundary_match_ascii, exact_match_ascii, prefix_match_ascii,
+    suffix_match_ascii, term_exists_ascii,
 };
 
 pub use super::scoring::{
@@ -41,7 +42,10 @@ pub(super) fn match_term_ascii_inner(
             scratch,
             out_positions,
         ),
-        TermKind::Exact => exact_match_ascii(term, text, scheme, out_positions),
+        TermKind::Exact => exact_match_ascii(term, text, scheme, forward, out_positions),
+        TermKind::ExactBoundary => {
+            exact_boundary_match_ascii(term, text, scheme, forward, out_positions)
+        }
         TermKind::Prefix => prefix_match_ascii(term, text, scheme, out_positions),
         TermKind::Suffix => suffix_match_ascii(term, text, scheme, out_positions),
         TermKind::Equal => equal_match_ascii(term, text, scheme, out_positions),
@@ -91,6 +95,7 @@ fn eval_plan_single_phase(
     let mut total_score: i32 = 0;
     let mut min_begin: u32 = u32::MAX;
     let mut max_end: u32 = 0;
+    let mut min_end: u32 = u32::MAX;
     let mut any_positive = false;
 
     for &ci in order {
@@ -136,6 +141,9 @@ fn eval_plan_single_phase(
                     if tm.end > max_end {
                         max_end = tm.end;
                     }
+                    if tm.min_end < min_end {
+                        min_end = tm.min_end;
+                    }
                 }
                 any_positive = true;
                 clause_matched = true;
@@ -151,6 +159,7 @@ fn eval_plan_single_phase(
         score: total_score,
         begin: if any_positive && needs_span { min_begin } else { 0 },
         end: if any_positive && needs_span { max_end } else { 0 },
+        min_end: if any_positive && needs_span { min_end } else { 0 },
     })
 }
 
@@ -208,11 +217,7 @@ impl PlanEvaluator for FzfV2Evaluator {
         scratch: &mut MatcherScratch,
     ) -> Option<TermMatch> {
         if plan.clauses.is_empty() {
-            return Some(TermMatch {
-                score: 0,
-                begin: 0,
-                end: 0,
-            });
+            return Some(TermMatch::ZERO);
         }
         // Check `is_all_ascii` once per line (skip when the sole term is non-ASCII).
         if plan.clauses.len() == 1
@@ -235,13 +240,13 @@ impl PlanEvaluator for FzfV2Evaluator {
         needs_span: bool,
         scratch: &mut MatcherScratch,
     ) -> Option<TermMatch> {
+        debug_assert!(
+            !is_ascii_hint || simd::is_all_ascii(text),
+            "eval_plan_hint called with is_ascii_hint=true on non-ASCII text"
+        );
         let nc = plan.clauses.len();
         if nc == 0 {
-            return Some(TermMatch {
-                score: 0,
-                begin: 0,
-                end: 0,
-            });
+            return Some(TermMatch::ZERO);
         }
 
         if nc == 1 {
@@ -276,11 +281,7 @@ impl PlanEvaluator for FzfV2Evaluator {
                     .is_some()
                 };
                 return if !exists {
-                    Some(TermMatch {
-                        score: 0,
-                        begin: 0,
-                        end: 0,
-                    })
+                    Some(TermMatch::ZERO)
                 } else {
                     None
                 };
@@ -324,7 +325,10 @@ impl PlanEvaluator for FzfV2Evaluator {
             && plan.clauses.iter().any(|c| {
                 c.terms.iter().any(|t| {
                     !t.inverse
-                        && matches!(t.kind, TermKind::Fuzzy | TermKind::Exact)
+                        && matches!(
+                            t.kind,
+                            TermKind::Fuzzy | TermKind::Exact | TermKind::ExactBoundary
+                        )
                         && t.raw_pattern.len() >= 2
                 })
             });
@@ -377,6 +381,7 @@ impl PlanEvaluator for FzfV2Evaluator {
         let mut total_score: i32 = 0;
         let mut min_begin: u32 = u32::MAX;
         let mut max_end: u32 = 0;
+        let mut min_end: u32 = u32::MAX;
         let mut any_positive = false;
 
         if last_is_single_pos {
@@ -394,6 +399,7 @@ impl PlanEvaluator for FzfV2Evaluator {
             if needs_span {
                 min_begin = tm.begin;
                 max_end = tm.end;
+                min_end = tm.min_end;
             }
             any_positive = true;
         }
@@ -420,6 +426,9 @@ impl PlanEvaluator for FzfV2Evaluator {
                 if tm.end > max_end {
                     max_end = tm.end;
                 }
+                if tm.min_end < min_end {
+                    min_end = tm.min_end;
+                }
             }
             any_positive = true;
         }
@@ -428,6 +437,7 @@ impl PlanEvaluator for FzfV2Evaluator {
             score: total_score,
             begin: if any_positive && needs_span { min_begin } else { 0 },
             end: if any_positive && needs_span { max_end } else { 0 },
+            min_end: if any_positive && needs_span { min_end } else { 0 },
         })
     }
 

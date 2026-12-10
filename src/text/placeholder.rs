@@ -50,18 +50,18 @@ impl Drop for ExpandedCommand {
 }
 
 /// Quotes `bytes` as a single POSIX shell argument (`'...'`, escaping interior `'` as `'\''`).
+/// Strips interior NUL bytes so expanded arguments never fail `Command::spawn` with `InvalidInput`.
 /// Invalid UTF-8 bytes are replaced with U+FFFD so quoting never panics.
 pub fn shell_quote_posix(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut out = String::with_capacity(text.len() + 2);
     out.push('\'');
-    let mut first = true;
-    for part in text.split('\'') {
-        if !first {
-            out.push_str("'\\''");
+    for ch in text.chars() {
+        match ch {
+            '\0' => {}
+            '\'' => out.push_str("'\\''"),
+            c => out.push(c),
         }
-        first = false;
-        out.push_str(part);
     }
     out.push('\'');
     out
@@ -238,15 +238,26 @@ fn extract_ranges_from_bytes(
         }
     }
 
+    let is_ws = matches!(delimiter, FieldDelimiter::Whitespace);
     let mut buf = Vec::new();
     for (idx, &(lo, hi)) in resolved.iter().enumerate() {
-        // Keep interior delimiters between selected ranges; strip the trailing delimiter on the last.
-        let end = if idx + 1 < resolved.len() {
+        let mut start = tokens[lo].start;
+        // Under whitespace tokenization, `tokenize_into` attaches leading whitespace to
+        // token 0, whereas `fzf` excludes leading whitespace before field 1 even with `s`.
+        if is_ws && lo == 0 {
+            let limit = tokens[0].content_end;
+            while start < limit && bytes[start].is_ascii_whitespace() {
+                start += 1;
+            }
+        }
+        // Keep interior delimiters between selected ranges, and preserve trailing whitespace
+        // under `FieldDelimiter::Whitespace` when `preserve_space` (`s`) is set.
+        let end = if idx + 1 < resolved.len() || (preserve_space && is_ws) {
             tokens[hi].end
         } else {
             tokens[hi].content_end
         };
-        buf.extend_from_slice(&bytes[tokens[lo].start..end]);
+        buf.extend_from_slice(&bytes[start..end]);
     }
 
     if preserve_space {
@@ -274,7 +285,14 @@ fn extract_item_bytes(
 
 fn append_formatted(bytes: &[u8], raw: bool, out: &mut String) {
     if raw {
-        out.push_str(&String::from_utf8_lossy(bytes));
+        let text = String::from_utf8_lossy(bytes);
+        if text.contains('\0') {
+            for part in text.split('\0') {
+                out.push_str(part);
+            }
+        } else {
+            out.push_str(&text);
+        }
     } else {
         out.push_str(&shell_quote_posix(bytes));
     }
@@ -377,10 +395,11 @@ fn expand_spec(
 ) {
     match &spec.target {
         PlaceholderTarget::Query(ranges_opt) => {
+            // Query field indexing always tokenizes on whitespace regardless of `-d`.
             let val = extract_ranges_from_bytes(
                 ctx.query.as_bytes(),
                 ranges_opt.as_deref(),
-                ctx.delimiter,
+                &FieldDelimiter::Whitespace,
                 spec.preserve_space,
                 tokens,
             );
@@ -415,11 +434,88 @@ fn expand_spec(
     }
 }
 
+/// Dynamic inputs referenced by a placeholder template (`{q...}` or `{+...}`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TemplateDependencies {
+    pub uses_query: bool,
+    pub uses_selected: bool,
+}
+
+/// Scans `template` for valid placeholders referencing the query or multi-select items,
+/// respecting backslash escaping (`\{q}`, `\\{q}`).
+pub fn template_dependencies(template: &str) -> TemplateDependencies {
+    let bytes = template.as_bytes();
+    let n = bytes.len();
+    let mut deps = TemplateDependencies::default();
+    let mut i = 0usize;
+
+    while i < n {
+        let b = bytes[i];
+        if b == b'\\' {
+            let mut bs_end = i;
+            while bs_end < n && bytes[bs_end] == b'\\' {
+                bs_end += 1;
+            }
+            if let Some((close_idx, spec)) = find_recognized_placeholder(template, bs_end) {
+                if (bs_end - i).is_multiple_of(2) {
+                    record_spec_dependencies(&spec, &mut deps);
+                }
+                i = close_idx + 1;
+                continue;
+            }
+            i = bs_end;
+            continue;
+        }
+        if b == b'{' {
+            if let Some((close_idx, spec)) = find_recognized_placeholder(template, i) {
+                record_spec_dependencies(&spec, &mut deps);
+                i = close_idx + 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let ch = template[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+
+    deps
+}
+
+fn record_spec_dependencies(spec: &PlaceholderSpec, deps: &mut TemplateDependencies) {
+    if spec.multi {
+        deps.uses_selected = true;
+    }
+    if matches!(spec.target, PlaceholderTarget::Query(_)) {
+        deps.uses_query = true;
+    }
+}
+
+fn find_recognized_placeholder(template: &str, open_idx: usize) -> Option<(usize, PlaceholderSpec)> {
+    let bytes = template.as_bytes();
+    if open_idx >= bytes.len() || bytes[open_idx] != b'{' {
+        return None;
+    }
+    let mut j = open_idx + 1;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'}' => {
+                let inner = &template[open_idx + 1..j];
+                let spec = parse_placeholder(inner)?;
+                return Some((j, spec));
+            }
+            b'{' | b'\n' => return None,
+            _ => j += 1,
+        }
+    }
+    None
+}
+
 /// Expands `fzf`-compatible placeholders in `template` using `ctx`.
 ///
 /// Supports `{}`, `{q}`, `{n}`, `{+}`, `{+n}`, field ranges (`{1}`, `{2..}`, `{-1}`, `{1,3}`),
-/// modifier flags (`r`, `s`, `f`, `+`), and backslash-escaped `\{` / `\}`. Non-placeholder brace
-/// expressions are preserved verbatim.
+/// modifier flags (`r`, `s`, `f`, `+`), and backslash-escaped placeholders (`\{}`, `\\{}`).
+/// Non-placeholder brace expressions and backslashes before non-placeholders stay verbatim.
 pub fn expand_template(template: &str, ctx: &PlaceholderContext<'_>) -> ExpandedCommand {
     let bytes = template.as_bytes();
     let n = bytes.len();
@@ -430,31 +526,33 @@ pub fn expand_template(template: &str, ctx: &PlaceholderContext<'_>) -> Expanded
 
     while i < n {
         let b = bytes[i];
-        if b == b'\\' && i + 1 < n && (bytes[i + 1] == b'{' || bytes[i + 1] == b'}') {
-            out.push(bytes[i + 1] as char);
-            i += 2;
+        if b == b'\\' {
+            let mut bs_end = i;
+            while bs_end < n && bytes[bs_end] == b'\\' {
+                bs_end += 1;
+            }
+            let bs_count = bs_end - i;
+            if let Some((close_idx, spec)) = find_recognized_placeholder(template, bs_end) {
+                for _ in 0..(bs_count / 2) {
+                    out.push('\\');
+                }
+                if bs_count % 2 == 1 {
+                    out.push_str(&template[bs_end..=close_idx]);
+                } else {
+                    expand_spec(&spec, ctx, &mut tokens, &mut temp_files, &mut out);
+                }
+                i = close_idx + 1;
+                continue;
+            }
+            out.push_str(&template[i..bs_end]);
+            i = bs_end;
             continue;
         }
         if b == b'{' {
-            let mut j = i + 1;
-            let mut close = None;
-            while j < n {
-                match bytes[j] {
-                    b'}' => {
-                        close = Some(j);
-                        break;
-                    }
-                    b'{' | b'\n' => break,
-                    _ => j += 1,
-                }
-            }
-            if let Some(close_idx) = close {
-                let inner = &template[i + 1..close_idx];
-                if let Some(spec) = parse_placeholder(inner) {
-                    expand_spec(&spec, ctx, &mut tokens, &mut temp_files, &mut out);
-                    i = close_idx + 1;
-                    continue;
-                }
+            if let Some((close_idx, spec)) = find_recognized_placeholder(template, i) {
+                expand_spec(&spec, ctx, &mut tokens, &mut temp_files, &mut out);
+                i = close_idx + 1;
+                continue;
             }
             out.push('{');
             i += 1;

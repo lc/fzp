@@ -101,7 +101,7 @@ impl ChunkMeta {
             |it| it.sort_len,
             |it| it.item_index,
             |item| {
-                max_bg = max_bg.max(item.match_end);
+                max_bg = max_bg.max(item.match_min_end);
                 if track_pk {
                     let pk = pathname_tiebreak_key(item);
                     if pk != u32::MAX && pk > max_pk {
@@ -194,7 +194,7 @@ fn sort_equal_score_bucket(
                 return;
             }
             TiebreakKind::Begin
-                if try_counting_sort_1d(bucket, scratch, |it| it.match_end as usize) =>
+                if try_counting_sort_1d(bucket, scratch, |it| it.match_min_end as usize) =>
             {
                 return;
             }
@@ -309,7 +309,6 @@ fn select_dispatch_plan(
                     };
                 }
             }
-            // `fzf --tiebreak=begin` compares `match_end` per `result.go`.
             TiebreakKind::Begin
                 if meta.core.is_sorted && (meta.max_begin as usize) < MAX_LENGTH_BUCKETS =>
             {
@@ -503,8 +502,10 @@ fn rank_chunks_descending(
             ranked
         }
         DispatchPlan::Begin2D { stride, num_bins } => {
-            scatter_groups_2d(groups, total, &scores, stride, num_bins, |it| it.match_end as usize)
-                .0
+            scatter_groups_2d(groups, total, &scores, stride, num_bins, |it| {
+                it.match_min_end as usize
+            })
+            .0
         }
         DispatchPlan::EndQuantized { stride, num_bins } => {
             let (mut ranked, counts_2d) =
@@ -602,7 +603,7 @@ pub(crate) fn bucket_sort_descending(items: &mut [ScoredItem], tiebreaks: &[Tieb
         }
         DispatchPlan::Begin2D { stride, num_bins } => {
             scatter_in_place_2d(items, csz, threads, &scores, stride, num_bins, |it| {
-                it.match_end as usize
+                it.match_min_end as usize
             });
         }
         DispatchPlan::EndQuantized { stride, num_bins } => {

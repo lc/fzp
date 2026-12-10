@@ -96,9 +96,8 @@ where
                 let gb = &get_bytes;
                 let gl = &get_len;
                 hs.push(s.spawn(move || {
-                    let cap: usize = chunk.iter().map(|it| gl(it) + 1).sum();
-                    let mut buf = Vec::with_capacity(cap);
-                    gather_slice_with_prefetch(chunk, gb, out_delim, &mut buf);
+                    let mut buf = Vec::new();
+                    gather_into_buf(chunk, gb, gl, out_delim, &mut buf);
                     buf
                 }));
             }
@@ -133,12 +132,7 @@ where
                 while let Ok((bank, st, en, mut buf)) = rx_in.recv() {
                     buf.clear();
                     if !cancel_ref.load(Ordering::Relaxed) && st < en {
-                        let slice = &ranked[st..en];
-                        let needed: usize = slice.iter().map(|it| gl(it) + 1).sum();
-                        if buf.capacity() < needed {
-                            buf.reserve(needed - buf.capacity());
-                        }
-                        gather_slice_with_prefetch(slice, gb, out_delim, &mut buf);
+                        gather_into_buf(&ranked[st..en], gb, gl, out_delim, &mut buf);
                     }
                     if tx_out.send((bank, buf)).is_err() {
                         break;
@@ -181,15 +175,27 @@ where
             }
 
             for w in 0..workers {
-                if let Ok((b, buf)) = from_workers[w].recv() {
-                    debug_assert_eq!(b, cur_bank);
-                    if write_res.is_ok() && !buf.is_empty() {
-                        if let Err(e) = sink.write_raw(&buf) {
-                            cancel.store(true, Ordering::Relaxed);
-                            write_res = Err(e);
+                match from_workers[w].recv() {
+                    Ok((b, buf)) => {
+                        debug_assert_eq!(b, cur_bank);
+                        if write_res.is_ok() && !buf.is_empty() {
+                            if let Err(e) = sink.write_raw(&buf) {
+                                cancel.store(true, Ordering::Relaxed);
+                                write_res = Err(e);
+                            }
                         }
+                        banks[cur_bank][w] = buf;
                     }
-                    banks[cur_bank][w] = buf;
+                    Err(_) => {
+                        cancel.store(true, Ordering::Relaxed);
+                        if write_res.is_ok() {
+                            write_res = Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "emit worker disconnected before completing wave",
+                            ));
+                        }
+                        break;
+                    }
                 }
             }
 
@@ -242,6 +248,30 @@ pub(super) fn emit_scored_results(
 }
 
 #[inline]
+fn prepare_gather_buf(buf: &mut Vec<u8>, needed: usize) {
+    buf.clear();
+    if buf.capacity() < needed {
+        buf.reserve(needed);
+    }
+}
+
+#[inline]
+fn gather_into_buf<'a, T, FBytes, FLen>(
+    slice: &[T],
+    get_bytes: &FBytes,
+    get_len: &FLen,
+    out_delim: u8,
+    buf: &mut Vec<u8>,
+) where
+    FBytes: Fn(&T) -> &'a [u8],
+    FLen: Fn(&T) -> usize,
+{
+    let needed: usize = slice.iter().map(|it| get_len(it) + 1).sum();
+    prepare_gather_buf(buf, needed);
+    gather_slice_with_prefetch(slice, get_bytes, out_delim, buf);
+}
+
+#[inline]
 fn gather_slice_with_prefetch<'a, T, FBytes>(
     chunk: &[T],
     get_bytes: &FBytes,
@@ -258,5 +288,63 @@ fn gather_slice_with_prefetch<'a, T, FBytes>(
         }
         buf.extend_from_slice(get_bytes(&chunk[i]));
         buf.push(out_delim);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ingest::VecSink;
+
+    #[test]
+    fn prepare_gather_buf_reserves_full_needed_capacity_after_clear() {
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(&[b'a'; 64]);
+        let initial_cap = buf.capacity();
+        assert_eq!(initial_cap, 64);
+
+        // Request strictly between `initial_cap` and `2 * initial_cap`:
+        // `buf.reserve(needed - cap)` after `clear()` would be a no-op because `0 + 36 <= 64`.
+        prepare_gather_buf(&mut buf, 100);
+        assert_eq!(buf.len(), 0);
+        assert!(
+            buf.capacity() >= 100,
+            "expected capacity >= 100 after clear+reserve, got {}",
+            buf.capacity()
+        );
+
+        let items: Vec<&[u8]> = vec![b"012345678"; 10];
+        let ptr_before = buf.as_ptr();
+        gather_slice_with_prefetch(&items, &|s: &&[u8]| *s, b'\n', &mut buf);
+        assert_eq!(buf.as_ptr(), ptr_before, "unexpected reallocation during gather");
+        assert_eq!(buf.len(), 100);
+    }
+
+    #[test]
+    fn emit_ranked_slices_multi_wave_grows_reused_bank_buffers_without_gaps() {
+        // Build 3 waves: waves 0..2 use short entries; wave 2 uses much longer entries so
+        // bank 0 buffers are cleared and grown past their initial capacity on reuse.
+        let short = b"short_line";
+        let long = b"much_longer_payload_that_forces_bank_buffer_growth_on_reuse_wave";
+        let total = EMIT_MAX_WAVE_ITEMS * 2 + 2000;
+        let items: Vec<bool> = (0..total).map(|i| i >= EMIT_MAX_WAVE_ITEMS * 2).collect();
+
+        let mut sink = VecSink::new();
+        emit_ranked_slices(
+            &items,
+            |&is_long| if is_long { long.as_slice() } else { short.as_slice() },
+            |&is_long| if is_long { long.len() } else { short.len() },
+            b'\n',
+            4,
+            &mut sink,
+        )
+        .unwrap();
+
+        let expected_bytes = EMIT_MAX_WAVE_ITEMS * 2 * (short.len() + 1) + 2000 * (long.len() + 1);
+        assert_eq!(sink.as_bytes().len(), expected_bytes);
+        assert!(sink.as_bytes().starts_with(b"short_line\n"));
+        assert!(sink
+            .as_bytes()
+            .ends_with(b"much_longer_payload_that_forces_bank_buffer_growth_on_reuse_wave\n"));
     }
 }

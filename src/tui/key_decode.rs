@@ -2,6 +2,14 @@
 
 use crate::ports::KeyCode;
 
+#[cfg(test)]
+#[path = "key_decode_tests.rs"]
+mod tests;
+
+/// Upper bound in bytes (including introducer) for waiting on an incomplete CSI sequence.
+/// Long SGR mouse reports such as `\x1b[<35;1234;56789M` fit well within this cap.
+const MAX_CSI_LEN: usize = 64;
+
 /// Extracts and removes the first CSI cursor position report (`\x1b[row;colR`) from `buf`,
 /// leaving any surrounding user bytes untouched.
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
@@ -40,55 +48,69 @@ pub(super) fn extract_dsr_response(buf: &mut Vec<u8>) -> Option<(u16, u16)> {
     None
 }
 
+/// Returns the expected RFC 3629 UTF-8 byte length for a valid leading byte, or `None` for
+/// continuation bytes (`0x80..=0xBF`), overlong leads (`0xC0..=0xC1`), and `0xF5..=0xFF`.
 #[inline]
-fn utf8_lead_width(b0: u8) -> usize {
-    if b0 & 0xe0 == 0xc0 {
-        2
-    } else if b0 & 0xf0 == 0xe0 {
-        3
-    } else if b0 & 0xf8 == 0xf0 {
-        4
-    } else {
-        1
+fn utf8_lead_width(b0: u8) -> Option<usize> {
+    match b0 {
+        0x00..=0x7f => Some(1),
+        0xc2..=0xdf => Some(2),
+        0xe0..=0xef => Some(3),
+        0xf0..=0xf4 => Some(4),
+        _ => None,
     }
 }
 
-/// Returns `true` if `buf` starts with an incomplete escape sequence or multi-byte UTF-8 lead
-/// byte that merits a short follow-up `poll`/`read` before decoding.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) fn needs_followup(buf: &[u8]) -> bool {
-    if buf.is_empty() {
-        return false;
-    }
-    let b0 = buf[0];
-    if b0 == 0x1b {
-        if buf.len() == 1 {
-            return true;
-        }
-        if buf[1] == b'[' {
-            if buf.len() >= 16 {
-                return false;
-            }
-            for &b in &buf[2..] {
-                if (0x40..=0x7e).contains(&b) || !(0x20..=0x3f).contains(&b) {
-                    return false;
-                }
-            }
-            return true;
-        }
-        if buf[1] == b'O' && buf.len() == 2 {
-            return true;
-        }
-        return false;
-    }
-    if b0 >= 0x80 {
-        let width = utf8_lead_width(b0);
-        return width > 1 && buf.len() < width;
-    }
-    false
+enum Utf8Prefix {
+    Complete(char, usize),
+    Incomplete,
+    Invalid(usize),
 }
 
-fn parse_csi(rest: &[u8]) -> Option<(usize, Option<KeyCode>)> {
+/// Validates the leading UTF-8 scalar in `slice` without mutating it.
+///
+/// Uses `std::str::from_utf8` so overlong sequences, UTF-16 surrogates, out-of-range code points,
+/// and truncated prefixes return exact maximal ill-formed subpart lengths per RFC 3629 without
+/// consuming following valid bytes.
+fn inspect_utf8_prefix(slice: &[u8]) -> Utf8Prefix {
+    let Some(&b0) = slice.first() else {
+        return Utf8Prefix::Invalid(0);
+    };
+    let Some(width) = utf8_lead_width(b0) else {
+        return Utf8Prefix::Invalid(1);
+    };
+    let prefix = &slice[..slice.len().min(width)];
+    match std::str::from_utf8(prefix) {
+        Ok(s) => match s.chars().next() {
+            Some(ch) => Utf8Prefix::Complete(ch, width),
+            None => Utf8Prefix::Invalid(1),
+        },
+        Err(err) => match err.error_len() {
+            None => Utf8Prefix::Incomplete,
+            Some(bad_len) => Utf8Prefix::Invalid(bad_len.max(1)),
+        },
+    }
+}
+
+enum CsiScan {
+    Complete {
+        param_end: usize,
+        inter_end: usize,
+        final_byte: u8,
+        consumed: usize,
+    },
+    Incomplete,
+    Malformed {
+        consumed: usize,
+    },
+}
+
+/// Scans ECMA-48 CSI bytes after the introducer (`\x1b[` or `\x1b\x1b[`).
+///
+/// Parameter bytes occupy `0x30..=0x3F`, intermediate bytes `0x20..=0x2F`, and the final byte
+/// `0x40..=0x7E`. Malformed sequences report how many bytes to discard so parameter bytes never
+/// leak as literal characters while preserving any interrupting control/escape byte.
+fn scan_csi(rest: &[u8], prefix_len: usize) -> CsiScan {
     let mut idx = 0usize;
     while idx < rest.len() && (0x30..=0x3f).contains(&rest[idx]) {
         idx += 1;
@@ -97,19 +119,94 @@ fn parse_csi(rest: &[u8]) -> Option<(usize, Option<KeyCode>)> {
     while idx < rest.len() && (0x20..=0x2f).contains(&rest[idx]) {
         idx += 1;
     }
-    if idx >= rest.len() || !(0x40..=0x7e).contains(&rest[idx]) {
+    let inter_end = idx;
+
+    if idx < rest.len() {
+        let b = rest[idx];
+        if (0x40..=0x7e).contains(&b) {
+            return CsiScan::Complete {
+                param_end,
+                inter_end,
+                final_byte: b,
+                consumed: idx + 1,
+            };
+        }
+        if (0x30..=0x3f).contains(&b) {
+            // Parameter byte after an intermediate byte enters ECMA-48 csi_ignore:
+            // skip remaining CSI body bytes up to and including the final byte.
+            while idx < rest.len() && (0x20..=0x3f).contains(&rest[idx]) {
+                idx += 1;
+            }
+            if idx < rest.len() && (0x40..=0x7e).contains(&rest[idx]) {
+                return CsiScan::Malformed { consumed: idx + 1 };
+            }
+            if idx < rest.len() {
+                return CsiScan::Malformed { consumed: idx };
+            }
+            if prefix_len + rest.len() >= MAX_CSI_LEN {
+                return CsiScan::Malformed {
+                    consumed: rest.len(),
+                };
+            }
+            return CsiScan::Incomplete;
+        }
+        return CsiScan::Malformed { consumed: idx };
+    }
+
+    if prefix_len + rest.len() >= MAX_CSI_LEN {
+        CsiScan::Malformed {
+            consumed: rest.len(),
+        }
+    } else {
+        CsiScan::Incomplete
+    }
+}
+
+/// Returns `true` if `buf` starts with an incomplete escape sequence or multi-byte UTF-8 prefix
+/// that merits a short follow-up `poll`/`read` before decoding.
+pub(super) fn needs_followup(buf: &[u8]) -> bool {
+    let Some(&b0) = buf.first() else {
+        return false;
+    };
+    if b0 == 0x1b {
+        if buf.len() == 1 {
+            return true;
+        }
+        let b1 = buf[1];
+        if b1 == b'[' {
+            return matches!(scan_csi(&buf[2..], 2), CsiScan::Incomplete);
+        }
+        if b1 == b'O' {
+            return buf.len() == 2;
+        }
+        if b1 == 0x1b {
+            if buf.len() == 2 {
+                return true;
+            }
+            if buf[2] == b'[' {
+                return matches!(scan_csi(&buf[3..], 3), CsiScan::Incomplete);
+            }
+            if buf[2] == b'O' {
+                return buf.len() == 3;
+            }
+            return false;
+        }
+        if b1 >= 0x80 {
+            return matches!(inspect_utf8_prefix(&buf[1..]), Utf8Prefix::Incomplete);
+        }
+        return false;
+    }
+    if b0 >= 0x80 {
+        return matches!(inspect_utf8_prefix(buf), Utf8Prefix::Incomplete);
+    }
+    false
+}
+
+fn parse_csi_key(params: &[u8], inter: &[u8], final_byte: u8) -> Option<KeyCode> {
+    if !inter.is_empty() {
         return None;
     }
-    let params = &rest[..param_end];
-    let inter = &rest[param_end..idx];
-    let final_byte = rest[idx];
-    let consumed = idx + 1;
-
-    if !inter.is_empty() {
-        return Some((consumed, None));
-    }
-
-    let key = match (params, final_byte) {
+    match (params, final_byte) {
         (b"", b'A') => Some(KeyCode::Up),
         (b"", b'B') => Some(KeyCode::Down),
         (b"", b'C') => Some(KeyCode::Right),
@@ -139,8 +236,18 @@ fn parse_csi(rest: &[u8]) -> Option<(usize, Option<KeyCode>)> {
         (b"23", b'~') => Some(KeyCode::F(11)),
         (b"24", b'~') => Some(KeyCode::F(12)),
         _ => None,
-    };
-    Some((consumed, key))
+    }
+}
+
+fn parse_double_esc_csi_key(params: &[u8], inter: &[u8], final_byte: u8) -> Option<KeyCode> {
+    if !inter.is_empty() {
+        return None;
+    }
+    match (params, final_byte) {
+        (b"", b'A') => Some(KeyCode::AltUp),
+        (b"", b'B') => Some(KeyCode::AltDown),
+        _ => None,
+    }
 }
 
 fn parse_ss3(b: u8) -> Option<KeyCode> {
@@ -193,224 +300,161 @@ fn decode_ascii_byte(b: u8) -> Option<KeyCode> {
     }
 }
 
-/// Consumes bytes from the front of `buf` until the next recognizable `KeyCode` is decoded
-/// or `buf` is exhausted. Unknown CSI/SS3 sequences are discarded without emitting `Esc`.
-pub(super) fn decode_pending_bytes(buf: &mut Vec<u8>) -> Option<KeyCode> {
-    loop {
-        if buf.is_empty() {
-            return None;
+fn decode_csi_step(buf: &mut Vec<u8>, prefix_len: usize, double_esc: bool) -> Option<KeyCode> {
+    if !double_esc && buf.len() == prefix_len {
+        buf.drain(..prefix_len);
+        return Some(KeyCode::AltChar('['));
+    }
+    match scan_csi(&buf[prefix_len..], prefix_len) {
+        CsiScan::Complete {
+            param_end,
+            inter_end,
+            final_byte,
+            consumed,
+        } => {
+            let params = &buf[prefix_len..prefix_len + param_end];
+            let inter = &buf[prefix_len + param_end..prefix_len + inter_end];
+            let key = if double_esc {
+                parse_double_esc_csi_key(params, inter, final_byte)
+            } else {
+                parse_csi_key(params, inter, final_byte)
+            };
+            buf.drain(..prefix_len + consumed);
+            key
         }
-        let b0 = buf[0];
-        if b0 == 0x1b {
-            if buf.len() == 1 {
-                buf.clear();
-                return Some(KeyCode::Esc);
-            }
-            let b1 = buf[1];
-            if b1 == b'[' {
-                if let Some((consumed, key)) = parse_csi(&buf[2..]) {
-                    buf.drain(..2 + consumed);
-                    if let Some(k) = key {
-                        return Some(k);
-                    }
-                    continue;
-                }
-                buf.drain(..2);
-                continue;
-            }
-            if b1 == b'O' {
-                if buf.len() >= 3 {
-                    let b2 = buf[2];
-                    buf.drain(..3);
-                    if let Some(k) = parse_ss3(b2) {
-                        return Some(k);
-                    }
-                    continue;
-                }
-                buf.drain(..2);
-                continue;
-            }
-            if b1 == b'\r' {
-                buf.drain(..2);
-                return Some(KeyCode::AltEnter);
-            }
-            if (0x20..=0x7e).contains(&b1) {
-                buf.drain(..2);
-                return Some(KeyCode::AltChar(b1 as char));
-            }
-            buf.remove(0);
-            return Some(KeyCode::Esc);
+        CsiScan::Malformed { consumed } => {
+            buf.drain(..prefix_len + consumed);
+            None
         }
-
-        if b0 >= 0x80 {
-            let width = utf8_lead_width(b0);
-            if width > 1 && buf.len() >= width {
-                let mut seq = [0u8; 4];
-                seq[..width].copy_from_slice(&buf[..width]);
-                buf.drain(..width);
-                if let Ok(s) = std::str::from_utf8(&seq[..width]) {
-                    if let Some(ch) = s.chars().next() {
-                        return Some(KeyCode::Char(ch));
-                    }
-                }
-                continue;
-            }
-            buf.remove(0);
-            continue;
-        }
-
-        buf.remove(0);
-        if let Some(k) = decode_ascii_byte(b0) {
-            return Some(k);
+        CsiScan::Incomplete => {
+            // Follow-up already timed out; every byte after `prefix_len` is a CSI
+            // parameter/intermediate byte, so clearing avoids leaking any parameter text.
+            buf.clear();
+            None
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn decode_all(bytes: &[u8]) -> Vec<KeyCode> {
-        let mut buf = bytes.to_vec();
-        let mut out = Vec::new();
-        while let Some(k) = decode_pending_bytes(&mut buf) {
-            out.push(k);
+fn decode_escape_step(buf: &mut Vec<u8>) -> Option<KeyCode> {
+    if buf.len() == 1 {
+        buf.clear();
+        return Some(KeyCode::Esc);
+    }
+    let b1 = buf[1];
+    if b1 == b'[' {
+        return decode_csi_step(buf, 2, false);
+    }
+    if b1 == b'O' {
+        if buf.len() >= 3 && (0x40..=0x7e).contains(&buf[2]) {
+            let b2 = buf[2];
+            buf.drain(..3);
+            return parse_ss3(b2);
         }
-        out
+        buf.drain(..2);
+        return Some(KeyCode::AltChar('O'));
     }
-
-    #[test]
-    fn extract_dsr_preserves_surrounding_keystrokes() {
-        let mut buf = b"ab\x1b[18;1Rc".to_vec();
-        assert_eq!(extract_dsr_response(&mut buf), Some((18, 1)));
-        assert_eq!(buf, b"abc");
-
-        let mut incomplete = b"\x1b[18;".to_vec();
-        assert_eq!(extract_dsr_response(&mut incomplete), None);
-        assert_eq!(incomplete, b"\x1b[18;");
+    if b1 == 0x1b {
+        if buf.len() >= 3 && buf[2] == b'[' {
+            return decode_csi_step(buf, 3, true);
+        }
+        if buf.len() >= 3 && buf[2] == b'O' {
+            if buf.len() >= 4 && (0x40..=0x7e).contains(&buf[3]) {
+                let b3 = buf[3];
+                buf.drain(..4);
+                return match b3 {
+                    b'A' => Some(KeyCode::AltUp),
+                    b'B' => Some(KeyCode::AltDown),
+                    _ => None,
+                };
+            }
+            buf.drain(..3);
+            return None;
+        }
+        buf.remove(0);
+        return Some(KeyCode::Esc);
     }
-
-    #[test]
-    fn decode_ctrl_a_through_z_and_specials() {
-        assert_eq!(
-            decode_all(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]),
-            vec![
-                KeyCode::CtrlA,
-                KeyCode::CtrlB,
-                KeyCode::CtrlC,
-                KeyCode::CtrlD,
-                KeyCode::CtrlE,
-                KeyCode::CtrlF,
-                KeyCode::CtrlG,
-            ]
-        );
-        assert_eq!(
-            decode_all(&[0x08, 0x7f, 0x09, 0x0a, 0x0b, 0x0c, 0x0d]),
-            vec![
-                KeyCode::CtrlH,
-                KeyCode::Backspace,
-                KeyCode::Tab,
-                KeyCode::CtrlJ,
-                KeyCode::CtrlK,
-                KeyCode::CtrlL,
-                KeyCode::Enter,
-            ]
-        );
-        assert_eq!(
-            decode_all(&[
-                0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a
-            ]),
-            vec![
-                KeyCode::CtrlN,
-                KeyCode::CtrlO,
-                KeyCode::CtrlP,
-                KeyCode::CtrlQ,
-                KeyCode::CtrlR,
-                KeyCode::CtrlS,
-                KeyCode::CtrlT,
-                KeyCode::CtrlU,
-                KeyCode::CtrlV,
-                KeyCode::CtrlW,
-                KeyCode::CtrlX,
-                KeyCode::CtrlY,
-                KeyCode::CtrlZ,
-            ]
-        );
+    if b1 == 0x7f || b1 == 0x08 {
+        buf.drain(..2);
+        return Some(KeyCode::AltBackspace);
     }
+    if b1 == b'\r' || b1 == b'\n' {
+        buf.drain(..2);
+        return Some(KeyCode::AltEnter);
+    }
+    if (0x20..=0x7e).contains(&b1) {
+        buf.drain(..2);
+        return Some(KeyCode::AltChar(b1 as char));
+    }
+    if b1 >= 0x80 {
+        return match inspect_utf8_prefix(&buf[1..]) {
+            Utf8Prefix::Complete(ch, width) => {
+                buf.drain(..1 + width);
+                Some(KeyCode::AltChar(ch))
+            }
+            Utf8Prefix::Invalid(bad_len) => {
+                buf.drain(..1 + bad_len);
+                None
+            }
+            Utf8Prefix::Incomplete => {
+                buf.clear();
+                None
+            }
+        };
+    }
+    buf.remove(0);
+    Some(KeyCode::Esc)
+}
 
-    #[test]
-    fn decode_csi_ss3_alt_and_utf8() {
-        assert_eq!(
-            decode_all(b"\x1b[A\x1b[B\x1b[C\x1b[D\x1b[H\x1b[F\x1b[Z"),
-            vec![
-                KeyCode::Up,
-                KeyCode::Down,
-                KeyCode::Right,
-                KeyCode::Left,
-                KeyCode::Home,
-                KeyCode::End,
-                KeyCode::BackTab,
-            ]
-        );
-        assert_eq!(
-            decode_all(b"\x1b[1~\x1b[3~\x1b[4~\x1b[5~\x1b[6~\x1b[7~\x1b[8~"),
-            vec![
-                KeyCode::Home,
-                KeyCode::Delete,
-                KeyCode::End,
-                KeyCode::PageUp,
-                KeyCode::PageDown,
-                KeyCode::Home,
-                KeyCode::End,
-            ]
-        );
-        assert_eq!(
-            decode_all(b"\x1b[1;2A\x1b[1;2B\x1b[1;3A\x1b[1;3B"),
-            vec![
-                KeyCode::ShiftUp,
-                KeyCode::ShiftDown,
-                KeyCode::AltUp,
-                KeyCode::AltDown,
-            ]
-        );
-        assert_eq!(
-            decode_all(
-                b"\x1bOP\x1bOQ\x1bOR\x1bOS\x1b[15~\x1b[17~\x1b[18~\x1b[19~\x1b[20~\x1b[21~\x1b[23~\x1b[24~"
-            ),
-            vec![
-                KeyCode::F(1),
-                KeyCode::F(2),
-                KeyCode::F(3),
-                KeyCode::F(4),
-                KeyCode::F(5),
-                KeyCode::F(6),
-                KeyCode::F(7),
-                KeyCode::F(8),
-                KeyCode::F(9),
-                KeyCode::F(10),
-                KeyCode::F(11),
-                KeyCode::F(12),
-            ]
-        );
-        assert_eq!(
-            decode_all(b"\x1b\r\x1bj\x1b \x1b"),
-            vec![
-                KeyCode::AltEnter,
-                KeyCode::AltChar('j'),
-                KeyCode::AltChar(' '),
-                KeyCode::Esc,
-            ]
-        );
-        assert_eq!(
-            decode_all("café".as_bytes()),
-            vec![
-                KeyCode::Char('c'),
-                KeyCode::Char('a'),
-                KeyCode::Char('f'),
-                KeyCode::Char('é'),
-            ]
-        );
-        // Unknown CSI is discarded without emitting a spurious Esc.
-        assert_eq!(decode_all(b"\x1b[999~x"), vec![KeyCode::Char('x')]);
+fn decode_one_step(buf: &mut Vec<u8>) -> Option<KeyCode> {
+    let b0 = buf[0];
+    if b0 == 0x1b {
+        return decode_escape_step(buf);
+    }
+    if b0 >= 0x80 {
+        return match inspect_utf8_prefix(buf) {
+            Utf8Prefix::Complete(ch, width) => {
+                buf.drain(..width);
+                Some(KeyCode::Char(ch))
+            }
+            Utf8Prefix::Invalid(bad_len) => {
+                buf.drain(..bad_len);
+                None
+            }
+            Utf8Prefix::Incomplete => {
+                buf.clear();
+                None
+            }
+        };
+    }
+    buf.remove(0);
+    decode_ascii_byte(b0)
+}
+
+/// Consumes bytes from the front of `buf` until the next recognizable `KeyCode` is decoded
+/// or `buf` is exhausted.
+///
+/// Re-checks `needs_followup` before each step so that after discarding an ignored escape
+/// sequence (such as focus-in `\x1b[I`), any trailing split escape or UTF-8 prefix invokes
+/// `fetch_followup` before finalizing `Esc` or discarding truncated bytes.
+pub(super) fn decode_pending_bytes<F>(
+    buf: &mut Vec<u8>,
+    mut fetch_followup: F,
+) -> Option<KeyCode>
+where
+    F: FnMut(&mut Vec<u8>),
+{
+    loop {
+        if buf.is_empty() {
+            return None;
+        }
+        if needs_followup(buf) {
+            fetch_followup(buf);
+            if buf.is_empty() {
+                return None;
+            }
+        }
+        if let Some(key) = decode_one_step(buf) {
+            return Some(key);
+        }
     }
 }

@@ -333,18 +333,14 @@ fn dp_neon_8lane<const WITH_SPAN: bool, const FORWARD: bool>(
         }
     }
 
-    let mut out = [TermMatch {
-        score: 0,
-        begin: 0,
-        end: 0,
-    }; 8];
+    let mut out = [TermMatch::ZERO; 8];
     if WITH_SPAN {
         for k in 0..8 {
-            out[k] = TermMatch {
-                score: sc[k] as i32,
-                begin: (batch[k].sidx + bg[k] as usize) as u32,
-                end: (batch[k].sidx + en[k] as usize + 1) as u32,
-            };
+            out[k] = TermMatch::single(
+                sc[k] as i32,
+                (batch[k].sidx + bg[k] as usize) as u32,
+                (batch[k].sidx + en[k] as usize + 1) as u32,
+            );
         }
         if has_ambig {
             for k in 0..8 {
@@ -362,11 +358,7 @@ fn dp_neon_8lane<const WITH_SPAN: bool, const FORWARD: bool>(
         }
     } else {
         for k in 0..8 {
-            out[k] = TermMatch {
-                score: sc[k] as i32,
-                begin: 0,
-                end: 0,
-            };
+            out[k] = TermMatch::single(sc[k] as i32, 0, 0);
         }
     }
     out
