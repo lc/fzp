@@ -1,0 +1,94 @@
+/// Byte span locating an item inside a `CorpusStore`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct ItemSpan {
+    pub slab_id: u32,
+    pub offset: u32,
+    pub len: u32,
+    pub index: u32,
+}
+
+/// Directory entry type reported by an OS directory reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DirEntryKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+    Unknown,
+}
+
+/// Result of matching a single item without position traceback (fast path).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct ScoredItem {
+    pub score: i32,
+    pub match_begin: u32,
+    pub match_end: u32,
+    /// Raw byte length of the item inside the corpus slab.
+    pub item_len: u32,
+    /// Trimmed Unicode character length (exact `fzf --tiebreak=length` metric).
+    pub sort_len: u32,
+    pub pathname_len: u32,
+    pub item_index: u32,
+    pub slab_id: u32,
+    pub offset: u32,
+}
+
+impl ScoredItem {
+    #[inline]
+    pub fn span(&self) -> ItemSpan {
+        ItemSpan {
+            slab_id: self.slab_id,
+            offset: self.offset,
+            len: self.item_len,
+            index: self.item_index,
+        }
+    }
+}
+
+/// Detailed match result including matched byte offsets (used for TUI highlighting).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchTrace {
+    pub score: i32,
+    pub begin: usize,
+    pub end: usize,
+    /// Sorted, deduplicated byte indices (start of matched characters) in the text.
+    pub positions: Vec<usize>,
+}
+
+/// Match score and byte span returned by term matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TermMatch {
+    pub score: i32,
+    pub begin: u32,
+    pub end: u32,
+}
+
+/// Compact 16-byte match for single-slab length tiebreak.
+/// Within one slab, byte offset preserves input line order.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scored16 {
+    pub score: i32,
+    pub offset: u32,
+    pub item_len: u32,
+    pub sort_len: u32,
+}
+
+/// Compact 24-byte match for single-slab `pathname,length` tiebreak.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scored24 {
+    pub score: i32,
+    pub offset: u32,
+    pub item_len: u32,
+    pub sort_len: u32,
+    pub pathname_key: u32,
+    pub item_index: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<Scored16>() == 16);
+    assert!(std::mem::size_of::<Scored24>() == 24);
+};

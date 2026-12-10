@@ -1,0 +1,167 @@
+//! Counting-bucket, radix, and histogram top-K rankers implementing exact `fzf` ordering.
+//!
+//! Dispatch overview:
+//! - `compact.rs`: single-slab `--tiebreak=length` (`Scored16`) and `--tiebreak=pathname,length`
+//!   (`Scored24`) paths where byte offset preserves input order.
+//! - `bucket.rs`: general `--filter` ranking over `ScoredItem` using counting/radix fast paths
+//!   and parallel LPT bucket sorting.
+//! - `topk.rs`: partial histogram + 3-way partition top-K selection for interactive TUI viewports.
+//! - `scatter.rs`: shared parallel radix scatter, chunk grouping, dense score-map, and LPT helpers.
+//!
+//! The exact tiebreak comparators below (`pathname_tiebreak_key`, `compare_tiebreaks_only`, and
+//! `compare_scored_items`) serve as the single reference ordering shared by all rankers.
+
+pub mod bucket;
+pub mod compact;
+mod scatter;
+pub mod topk;
+
+pub use bucket::BucketRanker;
+pub use compact::{
+    compare_scored16, compare_scored24_path, rank_chunks_scored16, rank_chunks_scored24_path,
+    Scored16, Scored24,
+};
+pub use topk::TopKRanker;
+
+use std::cmp::Ordering;
+
+use crate::domain::{ScoredItem, TiebreakCriterion};
+
+/// Exact `fzf --tiebreak=pathname` sort key (smaller is better):
+/// - If the match starts inside the final path segment (basename), returns the offset
+///   within the basename (`match_begin - basename_start`, so `0` at start of basename).
+/// - If the match starts before the last `/`, returns `u32::MAX` (all directory matches tie).
+#[inline]
+pub fn pathname_tiebreak_key(item: &ScoredItem) -> u32 {
+    let base_start = item.item_len.saturating_sub(item.pathname_len);
+    if item.match_begin >= base_start {
+        item.match_begin - base_start
+    } else {
+        u32::MAX
+    }
+}
+
+/// Compares two equal-score `ScoredItem`s using only tiebreak criteria and final `item_index`.
+#[inline]
+pub fn compare_tiebreaks_only(
+    a: &ScoredItem,
+    b: &ScoredItem,
+    tiebreaks: &[TiebreakCriterion],
+) -> Ordering {
+    // Pure-negation or empty-query matches (score == 0, no positive match span) preserve input
+    // order, matching `fzf`. Ordering `(match_end > 0)` before `(match_end == 0)` within
+    // `score == 0` guarantees a strict total order even on synthetic mixed datasets.
+    if a.score == 0 && b.score == 0 {
+        match (a.match_end == 0, b.match_end == 0) {
+            (true, true) => return a.item_index.cmp(&b.item_index),
+            (false, true) => return Ordering::Less,
+            (true, false) => return Ordering::Greater,
+            (false, false) => {}
+        }
+    }
+    for &criterion in tiebreaks {
+        let ord = match criterion {
+            TiebreakCriterion::Length => a.sort_len.cmp(&b.sort_len),
+            TiebreakCriterion::Pathname => {
+                pathname_tiebreak_key(a).cmp(&pathname_tiebreak_key(b))
+            }
+            // Exact `fzf --tiebreak=begin` (`result.go`): compares `match_end`
+            // (`minEnd - whitePrefixLen`).
+            TiebreakCriterion::Begin => a.match_end.cmp(&b.match_end),
+            // Exact `fzf --tiebreak=end`: prefer higher `match_end / (sort_len - match_end + 1)`,
+            // computed via overflow-free `u64` cross-multiplication.
+            TiebreakCriterion::End => {
+                let a_len = a.sort_len.max(a.match_end);
+                let b_len = b.sort_len.max(b.match_end);
+                let a_tail = a_len.saturating_sub(a.match_end) as u64 + 1;
+                let b_tail = b_len.saturating_sub(b.match_end) as u64 + 1;
+                (b.match_end as u64 * a_tail).cmp(&(a.match_end as u64 * b_tail))
+            }
+            TiebreakCriterion::Index => a.item_index.cmp(&b.item_index),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.item_index.cmp(&b.item_index)
+}
+
+/// Exact `fzf` total ordering over `ScoredItem`:
+/// 1. Higher `score` first (`b.score.cmp(&a.score)`).
+/// 2. Configured `tiebreaks` in order.
+/// 3. Deterministic final tiebreak by `item_index` ascending.
+#[inline]
+pub fn compare_scored_items(
+    a: &ScoredItem,
+    b: &ScoredItem,
+    tiebreaks: &[TiebreakCriterion],
+) -> Ordering {
+    match b.score.cmp(&a.score) {
+        Ordering::Equal => compare_tiebreaks_only(a, b, tiebreaks),
+        ord => ord,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk(
+        score: i32,
+        begin: u32,
+        end: u32,
+        item_len: u32,
+        pathname_len: u32,
+        item_index: u32,
+    ) -> ScoredItem {
+        ScoredItem {
+            score,
+            match_begin: begin,
+            match_end: end,
+            item_len,
+            sort_len: item_len,
+            pathname_len,
+            item_index,
+            slab_id: 0,
+            offset: 0,
+        }
+    }
+
+    #[test]
+    fn tiebreak_semantics_match_fzf() {
+        // Score always dominates.
+        let hi = mk(100, 10, 15, 50, 10, 5);
+        let lo = mk(90, 0, 3, 3, 3, 0);
+        assert_eq!(
+            compare_scored_items(&hi, &lo, &[TiebreakCriterion::Length]),
+            Ordering::Less
+        );
+
+        // Pathname: basename match beats dir match; earlier offset in basename beats later offset.
+        let base_0 = mk(50, 4, 7, 10, 6, 3); // base_start = 4 -> key = 0
+        let base_2 = mk(50, 6, 9, 10, 6, 2); // base_start = 4 -> key = 2
+        let in_dir = mk(50, 1, 4, 10, 4, 1); // base_start = 6 -> key = MAX
+        assert_eq!(
+            compare_scored_items(&base_0, &base_2, &[TiebreakCriterion::Pathname]),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_scored_items(&base_2, &in_dir, &[TiebreakCriterion::Pathname]),
+            Ordering::Less
+        );
+
+        // End: higher match_end / (sort_len - match_end + 1) comes first.
+        let near_end = mk(50, 5, 7, 8, 8, 2); // tail = 1
+        let far_end = mk(50, 1, 3, 8, 8, 1); // tail = 5
+        assert_eq!(
+            compare_scored_items(&near_end, &far_end, &[TiebreakCriterion::End]),
+            Ordering::Less
+        );
+
+        // Begin: smaller match_end comes first (matching fzf's result.go).
+        assert_eq!(
+            compare_scored_items(&far_end, &near_end, &[TiebreakCriterion::Begin]),
+            Ordering::Less
+        );
+    }
+}
