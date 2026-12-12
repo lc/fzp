@@ -7,6 +7,7 @@
 //!                         \-> domain (value types, query AST & UI specs)
 //!                         \-> ports  (trait interfaces)
 //!                         \-> shell  (zsh/bash/fish integration scripts)
+//! ffi  -> {ports, domain, matcher} (C ABI shared library surface)
 //! ```
 //!
 //! Execution paths (selected in `cli::run_from_env`):
@@ -20,6 +21,7 @@
 
 pub mod cli;
 pub mod domain;
+pub mod ffi;
 pub mod ingest;
 pub mod matcher;
 pub mod pipeline;

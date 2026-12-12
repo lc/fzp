@@ -1,4 +1,3 @@
-// slop-audit: ignore[scattered-unsafe] -- zero-dependency crate isolates POSIX FFI, SIMD intrinsics, and parallel radix scatter per domain module
 use std::fmt;
 use std::ops::Deref;
 use std::ptr::NonNull;
