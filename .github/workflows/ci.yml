@@ -21,6 +21,9 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test (release)
         run: cargo test --release --locked
+      - name: Test benchmark measurements
+        if: runner.os != 'Windows'
+        run: python3 -B -m unittest discover -s benches -v
       - name: Docs
         if: matrix.os == 'ubuntu-latest'
         env:

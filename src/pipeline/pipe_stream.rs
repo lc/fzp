@@ -2,19 +2,20 @@ use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex};
 
-use crate::domain::{ScoredItem, SearchConfig, TiebreakCriterion};
+use crate::domain::{QueryPlan, ScoredItem, SearchConfig};
 use crate::ingest::{read_delimited_slab, stream_reader_passthrough, CorpusArena};
-use crate::ports::{PlanEvaluator, QueryCompiler, ResultRanker, ResultSink};
+use crate::ports::{PlanEvaluator, ResultRanker, ResultSink};
 
 use super::emit::emit_scored_results;
 use super::filter::FilterStats;
-use super::scan::{
-    make_scored_item, needs_match_span, pick_rare_jump_anchor, scan_slab_range, FastScanScratch,
-    ItemLoc, SegmentedCollector, SlabScanSpec,
-};
+use super::scan::SlabScanSpec;
 
 /// Target size for delimiter-aligned slabs dispatched from the reader thread.
 const PIPE_SLAB_BYTES: usize = 1024 * 1024;
+
+/// Start transformed scans on several workers before a short input reaches EOF.
+/// Larger slabs amortize queue and allocation costs once all workers have work.
+const INITIAL_TRANSFORM_SLAB_BYTES: usize = 128 * 1024;
 
 /// Pre-faulted read buffer size; reading here before copying into a new slab
 /// avoids XNU `copyout` page faults while holding `PIPE_LOCK`.
@@ -35,7 +36,7 @@ struct PipeSlabDone {
 /// in-flight queue, `EINTR` retry, error propagation, and low-density slab compaction.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn filter_reader_streaming<R: Read>(
-    compiler: &dyn QueryCompiler,
+    plan: &QueryPlan,
     evaluator: &dyn PlanEvaluator,
     ranker: &dyn ResultRanker,
     mut reader: R,
@@ -44,9 +45,9 @@ pub(super) fn filter_reader_streaming<R: Read>(
     explicit_tiebreak: bool,
     sink: &mut dyn ResultSink,
 ) -> io::Result<FilterStats> {
-    let plan = compiler.compile(query, config);
-
-    if config.print_query {
+    // Previously buffered modes must produce no partial output on a read failure.
+    let print_early = config.is_fast_filter_eligible();
+    if config.print_query && print_early {
         sink.write_item(query.as_bytes(), config.output_delimiter)?;
     }
 
@@ -62,20 +63,10 @@ pub(super) fn filter_reader_streaming<R: Read>(
     }
 
     let tiebreaks = config.effective_tiebreaks(explicit_tiebreak);
-    let needs_pathname = tiebreaks.contains(&TiebreakCriterion::Pathname);
-    let trim_begin = tiebreaks.contains(&TiebreakCriterion::Begin)
-        || tiebreaks.contains(&TiebreakCriterion::End);
-    let needs_span = needs_match_span(&tiebreaks);
     let threads = config.resolve_matcher_threads().clamp(1, 16);
     let delim = config.delimiter;
-    let scan_spec = SlabScanSpec {
-        delim,
-        rare_anchor: pick_rare_jump_anchor(&plan, delim),
-        plan: &plan,
-        scheme: config.scheme,
-        needs_span,
-        evaluator,
-    };
+    let transformed = config.has_line_transforms();
+    let scan_spec = SlabScanSpec::new(plan, config, evaluator, &tiebreaks);
 
     // Bounded in-flight queue applies backpressure to fast pipe producers.
     let max_in_flight = (threads * 2).max(4);
@@ -88,13 +79,13 @@ pub(super) fn filter_reader_streaming<R: Read>(
     let mut read_error: Option<io::Error> = None;
 
     std::thread::scope(|s| {
-        for _ in 0..threads {
+        let spawn_worker = || {
             let rx_ref = &job_rx;
             let recycle_out = recycle_tx.clone();
             let done_out = done_tx.clone();
             let cancel_ref = &cancel;
             s.spawn(move || {
-                let mut bufs = FastScanScratch::new();
+                let mut worker = scan_spec.worker();
                 loop {
                     let job = {
                         let g = rx_ref.lock().unwrap();
@@ -106,32 +97,7 @@ pub(super) fn filter_reader_streaming<R: Read>(
                     if cancel_ref.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let mut collector = SegmentedCollector::<ScoredItem>::new();
-                    let mut local_rank: u32 = 0;
-                    scan_slab_range(
-                        &job.slab,
-                        0,
-                        job.slab.len(),
-                        &scan_spec,
-                        &mut bufs,
-                        &mut collector,
-                        |off, line, is_ascii, tm, col| {
-                            col.push(make_scored_item(
-                                line,
-                                is_ascii,
-                                tm,
-                                needs_pathname,
-                                trim_begin,
-                                ItemLoc {
-                                    item_index: local_rank,
-                                    slab_id: 0,
-                                    offset: off,
-                                },
-                            ));
-                            local_rank = local_rank.saturating_add(1);
-                        },
-                    );
-                    let mut items = collector.into_flat_vec();
+                    let mut items = worker.scan_range(&job.slab, 0, 0).into_flat_vec();
                     if items.is_empty() {
                         if job.slab.capacity() <= 2 * PIPE_SLAB_BYTES {
                             job.slab.clear();
@@ -169,9 +135,7 @@ pub(super) fn filter_reader_streaming<R: Read>(
                     });
                 }
             });
-        }
-        drop(done_tx);
-        drop(recycle_tx);
+        };
 
         // Non-zero fill forces physical page faults now rather than inside kernel `copyout`.
         let mut read_buf = vec![1u8; PIPE_READ_BUF_BYTES];
@@ -179,13 +143,19 @@ pub(super) fn filter_reader_streaming<R: Read>(
         let mut seq_id: usize = 0;
 
         loop {
+            let target = if transformed && threads > 1 && seq_id < threads {
+                INITIAL_TRANSFORM_SLAB_BYTES
+            } else {
+                PIPE_SLAB_BYTES
+            };
             let mut slab = if let Ok(mut recycled) = recycle_rx.try_recv() {
                 recycled.clear();
+                recycled.reserve(target.max(carry.len()));
                 recycled.extend_from_slice(&carry);
                 carry.clear();
                 recycled
             } else {
-                let mut v = Vec::with_capacity(PIPE_SLAB_BYTES.max(carry.len()));
+                let mut v = Vec::with_capacity(target.max(carry.len()));
                 v.extend_from_slice(&carry);
                 carry.clear();
                 v
@@ -194,13 +164,18 @@ pub(super) fn filter_reader_streaming<R: Read>(
             match read_delimited_slab(
                 &mut reader,
                 delim,
-                PIPE_SLAB_BYTES,
+                target,
                 &mut read_buf,
                 &mut slab,
                 &mut carry,
             ) {
                 Ok(hit_eof) => {
                     if !slab.is_empty() {
+                        // A short pipe may never fill a second slab. Start at most
+                        // one worker per job until the pool reaches its limit.
+                        if seq_id < threads {
+                            spawn_worker();
+                        }
                         let cur_seq = seq_id;
                         seq_id += 1;
                         if job_tx
@@ -226,10 +201,16 @@ pub(super) fn filter_reader_streaming<R: Read>(
         }
 
         drop(job_tx);
+        drop(done_tx);
+        drop(recycle_tx);
     });
 
     if let Some(err) = read_error {
         return Err(err);
+    }
+
+    if config.print_query && !print_early {
+        sink.write_item(query.as_bytes(), config.output_delimiter)?;
     }
 
     let mut completed: Vec<PipeSlabDone> = done_rx.into_iter().collect();
@@ -254,7 +235,8 @@ pub(super) fn filter_reader_streaming<R: Read>(
         let count = done.items.len() as u32;
         for item in &mut done.items {
             item.slab_id = final_slab_id;
-            item.item_index = item.item_index.saturating_add(base);
+            let rank = item.item_index.saturating_add(base);
+            item.item_index = if config.tac { u32::MAX - rank } else { rank };
         }
         global_rank_base = global_rank_base.saturating_add(count);
         slabs.push(done.retained_slab);

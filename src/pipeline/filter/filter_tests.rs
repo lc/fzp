@@ -299,3 +299,101 @@ fn ansi_with_nth_matches_visible_projected_fields_only() {
     );
     assert!(filter_lines(lines, "32m", &cfg).is_empty());
 }
+
+#[test]
+fn transformed_pipe_retains_original_fields_and_reverses_ties_across_slabs() {
+    let config = SearchConfig {
+        ansi: true,
+        tac: true,
+        print_query: true,
+        delimiter: 0,
+        matcher_threads: Some(2),
+        field_transform: FieldTransform {
+            delimiter: parse_delimiter(":").unwrap(),
+            with_nth: parse_field_ranges("3..").unwrap(),
+            nth: parse_field_ranges("1").unwrap(),
+        },
+        ..SearchConfig::default()
+    };
+    let mut input = "file:1:\x1b[31mcafé\x1b[0m:tail\0cafe:2:miss:cafe\0"
+        .as_bytes()
+        .to_vec();
+    // The first slab has sparse matches. The second contains a record larger
+    // than a standard slab, then an unterminated final match.
+    input.extend(std::iter::repeat_n(b'x', 64 * 1024));
+    input.push(0);
+    input.extend(std::iter::repeat_n(b'x', 1100 * 1024));
+    input.extend_from_slice("\0next:3:café:tail".as_bytes());
+
+    let mut sink = VecSink::new();
+    let stats = make_pipeline()
+        .filter_reader_streaming(input.as_slice(), "cafe", &config, false, &mut sink)
+        .unwrap();
+    assert_eq!(stats.matched_count, 2);
+    assert_eq!(
+        sink.as_bytes(),
+        "cafe\nnext:3:café:tail\nfile:1:café:tail\n".as_bytes()
+    );
+}
+
+#[test]
+fn tac_pipe_without_sort_reverses_input_order_even_for_lower_scores() {
+    let config = SearchConfig {
+        tac: true,
+        sort: false,
+        output_delimiter: 0,
+        ..SearchConfig::default()
+    };
+    let mut sink = VecSink::new();
+    make_pipeline()
+        .filter_reader_streaming(&b"ab\nmiss\na--b"[..], "ab", &config, false, &mut sink)
+        .unwrap();
+    assert_eq!(sink.as_bytes(), b"a--b\0ab\0");
+}
+
+#[test]
+fn transformed_pipe_empty_plan_strips_ansi_before_reversed_output() {
+    let config = SearchConfig {
+        tac: true,
+        ansi: true,
+        print_query: true,
+        ..SearchConfig::default()
+    };
+    let mut sink = VecSink::new();
+    make_pipeline()
+        .filter_reader_streaming(&b"a\n\x1b[31mb\x1b[0m"[..], "!", &config, false, &mut sink)
+        .unwrap();
+    assert_eq!(sink.as_bytes(), b"!\nb\na\n");
+}
+
+#[test]
+fn transformed_pipe_read_error_does_not_emit_query_or_partial_matches() {
+    use std::io::{self, Read};
+
+    struct FailingReader;
+    impl Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("read failed"))
+        }
+    }
+    let config = SearchConfig {
+        ansi: true,
+        print_query: true,
+        matcher_threads: Some(2),
+        ..SearchConfig::default()
+    };
+    let mut input = vec![b'x'; 1024 * 1024];
+    input[..4].copy_from_slice(b"hit\n");
+    let mut sink = VecSink::new();
+    let err = make_pipeline()
+        .filter_reader_streaming(
+            input.as_slice().chain(FailingReader),
+            "hit",
+            &config,
+            false,
+            &mut sink,
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Other);
+    assert!(sink.as_bytes().is_empty());
+}

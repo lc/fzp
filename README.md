@@ -128,6 +128,8 @@ Run `fzp -h` for option descriptions and examples. Quote filter queries so the s
 
 Command-line options override environment defaults. Fallback to an `FZF_*` variable happens only when its `FZP_*` counterpart is unset. If your fzf configuration contains unsupported options, use `FZP_DEFAULT_OPTS='' fzp` to start without them. An empty `FZP_DEFAULT_COMMAND` disables the fallback command and uses the walker.
 
+Streaming pipe filters use up to 16 matcher workers, including for ANSI stripping, field selection and `--tac`. Set `--threads=N` to use fewer. Header skipping and empty queries with transforms or `--tac` still buffer the input.
+
 ### Current Limitations (vs `fzf`)
 
 `fzp` is not a drop-in replacement for every fzf workflow. Search syntax, scoring, and ordering are tested against `fzf 0.70.0` for the covered cases; this is not a guarantee of complete compatibility. Unsupported options produce an error, including options inherited from `FZF_DEFAULT_OPTS`.
@@ -145,46 +147,68 @@ The following fzf features are not implemented:
 
 ## Performance
 
-Measured against `fzf 0.70.0` on Apple M4 Max (16 cores: 12P+4E, APFS) over a 786,847-file live tree (76.0 MB) and a 1,000,000-line (97.7 MB) path corpus built from it, with `FZP_DEFAULT_OPTS`/`FZF_DEFAULT_OPTS` cleared. All runs drain stdout through a real pipe (never `/dev/null`). All stdin filter workloads matched `fzf 0.70.0` byte for byte, all live walks matched the exact file set, and interactive pipe runs matched the top selected item.
+For the effect of changes within `fzp`, see the [before-and-after measurements and methodology](benches/README.md). The following tables compare two different tools, `fzf 0.70.0` and `fzp` at `e6985bb`.
 
-### Non-interactive filter (`-f`), POSIX pipe (`cat corpus | tool | drain`)
+These measurements used an Apple M4 Max with 16 cores and an APFS tree of 805,936 files (77.5 MB). The harness built a million-line path list (96.5 MB) from that tree, cleared both tools' default options and commands, and drained output through a pipe. Filter, walk and load times are medians of three runs. Each filter matched the reference output and exit status on the measured input transport. Live filters returned the same file sets. Interactive pipe tests selected the same top record.
 
-| Workload (1M lines, 97.7 MB) | `fzf 0.70.0` | `fzp` | Speedup |
+### Non-interactive filter (`-f`) through a POSIX pipe
+
+| Workload (1M lines) | `fzf 0.70.0` | `fzp` | Speedup |
 |---|---:|---:|---:|
-| `""` (empty passthrough) | 426.3 ms | 34.1 ms | 12.48x |
-| `a` (962k matches) | 616.8 ms | 62.2 ms | 9.92x |
-| `srcmainrs` (65k matches) | 107.3 ms | 29.7 ms | 3.62x |
-| `lib .h !test` (244k matches) | 263.1 ms | 37.3 ms | 7.06x |
-| `zzzznonexistent` (0 matches, rare byte) | 61.2 ms | 29.4 ms | 2.08x |
-| `eioauyrtns` (18k matches, common letters) | 84.7 ms | 26.6 ms | 3.18x |
-| `--tiebreak=end,begin,length -f libbin` | 232.6 ms | 38.2 ms | 6.09x |
-| `--ansi -f srcmainrs` (full SGR) | 312.3 ms | 44.5 ms | 7.01x |
-| `-d / --nth=-1 -f mainrs` | 160.3 ms | 38.3 ms | 4.18x |
-| `--tac -f ""` | 427.6 ms | 48.7 ms | 8.79x |
-| `--ansi -d : --with-nth=3.. --nth=1 --tac --print-query -f fnmain` | 1746.8 ms | 204.8 ms | 8.53x |
-| UTF-8 lines: `libbinpy` / UTF-8 query: `cafélib` | 313.8 / 926.9 ms | 51.3 / 89.1 ms | 6.11x / 10.40x |
+| `""` (empty passthrough) | 413.5 ms | 34.1 ms | 12.12× |
+| `a` (961k matches) | 607.9 ms | 59.7 ms | 10.18× |
+| `srcmainrs` (63k matches) | 102.8 ms | 29.0 ms | 3.55× |
+| `lib .h !test` (238k matches) | 261.0 ms | 37.0 ms | 7.06× |
+| `zzzznonexistent` (0 matches, rare byte) | 55.5 ms | 24.8 ms | 2.23× |
+| `eioauyrtns` (17k matches, common letters) | 73.3 ms | 26.5 ms | 2.77× |
+| `--tiebreak=end,begin,length -f libbin` | 230.1 ms | 39.6 ms | 5.81× |
+| `--ansi -f srcmainrs` (full SGR) | 303.9 ms | 33.8 ms | 9.00× |
+| `-d / --nth=-1 -f mainrs` | 161.9 ms | 28.7 ms | 5.63× |
+| `--tac -f ""` | 431.7 ms | 51.0 ms | 8.46× |
+| `--ansi -d : --with-nth=3.. --nth=1 --tac --print-query -f fnmain` | 1741.5 ms | 158.0 ms | 11.02× |
+| UTF-8 lines, `libbinpy` | 295.7 ms | 41.3 ms | 7.16× |
+| UTF-8 lines, `cafélib` | 989.7 ms | 83.3 ms | 11.88× |
 
-### Regular-file redirection (`< file | drain`, `mmap`), live walks, and interactive TUI
+### Regular-file redirection, live walks and interactive load
+
+The interactive load test runs each tool on a pseudoterminal with `--bind load:accept`.
 
 | Workload | `fzf 0.70.0` | `fzp` | Speedup |
 |---|---:|---:|---:|
-| Regular file (`mmap`, 1M): `""` / `a` / `srcmainrs` | 436.6 / 624.3 / 107.9 ms | 21.3 / 44.3 / 12.5 ms | 20.48x / 14.11x / 8.61x |
-| Live walk (787k files): `""` / `zzzznonexistent` | 1536.1 / 1274.8 ms | 601.9 / 544.9 ms | 2.55x / 2.34x |
-| Live walk (787k files): `srcmainrs` / `lib .h !test` | 1247.6 / 1399.3 ms | 622.2 / 516.6 ms | 2.01x / 2.71x |
-| Interactive TUI load (1M pipe, `--bind load:accept`): `""` / `srcmainrs` / `a` | 60.6 / 91.5 / 106.5 ms | 29.0 / 35.6 / 36.9 ms | 2.09x / 2.57x / 2.89x |
-| Interactive TUI load (1M pipe, `--bind load:accept`): `lib .h !test` | 212.0 ms | 36.3 ms | 5.84x |
-| Interactive TUI load (20k × 4 KB lines, `--bind load:accept`): `handlerresult` | 200.3 ms | 35.5 ms | 5.65x |
-| Interactive TUI load (200k SGR, `--ansi -d : --with-nth=3..`): `fn` | 248.9 ms | 17.8 ms | 13.99x |
-| Interactive TUI load (787k live walk, `--bind load:accept`): `""` / `srcmainrs` | 1277.1 / 1183.2 ms | 582.6 / 739.3 ms | 2.19x / 1.60x |
-| Interactive TUI typing (1M, net to settled frame): `a,BS,e,BS,i,BS,o,BS,s` / `srcmain+7×BS+lib` | 34.8 / 74.1 ms | 15.4 / 23.5 ms | 2.26x / 3.16x |
-| Interactive TUI typing (1M burst paste `libbinpy`, 0 ms inter-key) | 19.2 ms | 4.6 ms | 4.21x |
-| Interactive TUI typing (200k SGR `--ansi -d : --with-nth=3..`): `srcmain+7×BS+lib` | 26.7 ms | 20.2 ms | 1.32x |
-| Interactive TUI typing (20k × 4 KB lines): `handler+7×BS+speciaz` | 150.3 ms | 23.4 ms | 6.42x |
+| Regular file (`mmap`, 1M), `""` / `a` / `srcmainrs` | 428.3 / 649.3 / 108.7 ms | 21.1 / 45.1 / 12.7 ms | 20.26× / 14.38× / 8.59× |
+| Regular file (`mmap`, 1M), `lib .h !test` / `eioauyrtns` | 261.7 / 73.1 ms | 21.9 / 9.6 ms | 11.97× / 7.62× |
+| Live walk, `""` / `zzzznonexistent` / `eioauyrtns` | 1574.4 / 1240.7 / 1222.3 ms | 732.6 / 716.2 / 745.6 ms | 2.15× / 1.73× / 1.64× |
+| Live walk, `srcmainrs` / `lib .h !test` | 1325.2 / 1589.7 ms | 912.2 / 645.2 ms | 1.45× / 2.46× |
+| Interactive load (1M pipe), `""` / `srcmainrs` / `a` | 72.0 / 99.0 / 107.8 ms | 31.8 / 36.2 / 37.4 ms | 2.27× / 2.74× / 2.88× |
+| Interactive load (1M pipe), `lib .h !test` | 215.4 ms | 39.0 ms | 5.53× |
+| Interactive load (20k long lines), `handlerresult` | 193.5 ms | 39.2 ms | 4.94× |
+| Interactive load (200k SGR, `--ansi -d : --with-nth=3..`), `fn` | 236.6 ms | 18.3 ms | 12.92× |
+| Interactive load (live walk), `""` / `srcmainrs` | 1275.5 / 1382.5 ms | 778.2 / 808.3 ms | 1.64× / 1.71× |
 
-Peak RSS (`/usr/bin/time -l`, draining real stdout, `fzf` vs `fzp`): live walk `zzzznonexistent` 162.6 MB vs 3.0 MB;
-pipe 1M `srcmainrs` 168.4 MB vs 23.9 MB, `a` 292.4 MB vs 173.6 MB; regular-file `mmap` 1M `""` 170.6 MB vs 1.1 MB.
+### Interactive typing latency
 
-Reproduce locally with Python 3, `fzf 0.70.0`, and `/usr/bin/time` installed. Results depend on the machine, input tree, and filesystem cache; these tables describe a specific run, not a general speedup guarantee.
+The timer starts at the last key or paste write and stops at a complete result draw for the final query and expected count. Each case ran 21 times with 5 ms between keys except for the single-write paste. Earlier typing numbers subtracted scheduled delays and are no longer comparable.
+
+| Workload | `fzf` p50 | `fzf` p95 | `fzp` p50 | `fzp` p95 |
+|---|---:|---:|---:|---:|
+| 1M, alternate `a`, `e`, `i`, `o`, `s` with backspaces | 17.31 ms | 21.90 ms | 5.38 ms | 5.64 ms |
+| 1M, erase `srcmain` then type `lib` | 46.37 ms | 55.26 ms | 8.99 ms | 9.60 ms |
+| 1M, paste `libbinpy` | 19.65 ms | 22.62 ms | 4.70 ms | 5.11 ms |
+| 200k SGR with field selection, erase `srcmain` then type `lib` | 7.31 ms | 10.05 ms | 1.57 ms | 1.65 ms |
+| 20k long lines, erase `handler` then type `speciaz` | 59.84 ms | 75.85 ms | 1.24 ms | 9.05 ms |
+
+### Peak memory footprint
+
+Each value comes from one `/usr/bin/time -l` run with stdout drained through a pipe.
+
+| Workload | `fzf` | `fzp` |
+|---|---:|---:|
+| Live walk, `zzzznonexistent` | 168.4 MiB | 3.1 MiB |
+| Pipe (1M), `srcmainrs` | 166.6 MiB | 23.5 MiB |
+| Pipe (1M), `a` | 294.8 MiB | 172.6 MiB |
+| Regular file (1M), `""` | 169.5 MiB | 1.1 MiB |
+
+Run locally with Python 3.9+, `fzf 0.70.0`, and `/usr/bin/time` installed. Results depend on the machine, input tree and filesystem cache.
 
 ```bash
 cargo build --release
@@ -201,6 +225,7 @@ Run the unit and integration tests and check formatting and lints:
 
 ```bash
 cargo test --release --locked
+python3 -B -m unittest discover -s benches -v
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 ```

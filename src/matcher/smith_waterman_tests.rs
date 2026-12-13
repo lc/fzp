@@ -600,6 +600,7 @@ fn asymmetric_unicode_normalization_and_extended_latin() {
     assert!(eval_cfg("a", "A", &literal_cfg, &mut scratch).is_some());
     assert!(eval_cfg("a", "á", &literal_cfg, &mut scratch).is_none());
     assert!(eval_cfg("á", "Á", &literal_cfg, &mut scratch).is_some());
+    assert!(eval_cfg("ka", "Ka", &literal_cfg, &mut scratch).is_some());
 
     // 6. Mixed ASCII + accented pattern applies asymmetry per character.
     assert!(eval_cfg("aé", "áé", &default_cfg, &mut scratch).is_some());
@@ -619,6 +620,49 @@ fn asymmetric_unicode_normalization_and_extended_latin() {
     assert!(eval_cfg("nam$", "Việt Nam", &default_cfg, &mut scratch).is_some());
     assert!(eval_cfg("ao", "ǎǒ", &default_cfg, &mut scratch).is_some());
     assert!(eval_cfg("d", "Ðð", &default_cfg, &mut scratch).is_none());
+}
+
+#[test]
+fn unicode_fuzzy_window_preserves_left_context_before_case_folding() {
+    for (text, scheme, expected) in [
+        ("éab", ScoreScheme::Default, 36),
+        ("éAb", ScoreScheme::Default, 53),
+        ("é/áb", ScoreScheme::Path, 59),
+        ("é/áb", ScoreScheme::History, 56),
+    ] {
+        let scored = eval("ab", text, scheme).unwrap();
+        let traced = trace("ab", text, scheme).unwrap();
+        assert_eq!(scored.score, expected, "{text:?} {scheme:?}");
+        assert_eq!(traced.score, expected, "{text:?} {scheme:?}");
+    }
+}
+
+#[test]
+fn unicode_fuzzy_reused_scratch_tracks_lossy_runes_and_original_offsets() {
+    let cfg = SearchConfig::default();
+    let plan = FzfQueryCompiler.compile("ab", &cfg);
+    let mut scratch = MatcherScratch::default();
+    // The invalid sequences before A and B each consume two bytes but add only one rune.
+    let malformed = b"\xe2\x82/A\xf0\x9fB\xc3";
+    for (text, positions) in [
+        ("é/Á_B".as_bytes(), [3, 6]),
+        (malformed.as_slice(), [3, 6]),
+        ("🙂/A_B".as_bytes(), [5, 7]),
+    ] {
+        assert!(FzfV2Evaluator
+            .eval_plan(&plan, "áx".as_bytes(), cfg.scheme, &mut scratch)
+            .is_none());
+        let scored = FzfV2Evaluator
+            .eval_plan(&plan, text, cfg.scheme, &mut scratch)
+            .unwrap();
+        let traced = FzfV2Evaluator
+            .eval_plan_trace(&plan, text, cfg.scheme, &mut scratch)
+            .unwrap();
+        assert_eq!((scored.begin, scored.end), (2, 5));
+        assert_eq!((traced.begin, traced.end), (2, 5));
+        assert_eq!(traced.positions, positions);
+        assert_eq!(scored.score, traced.score);
+    }
 }
 
 #[test]

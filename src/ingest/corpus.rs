@@ -316,6 +316,9 @@ pub(crate) fn read_delimited_slab_bounded<R: Read>(
     }
 
     loop {
+        // Carry and earlier growth steps contain no delimiter. Scanning the prefix
+        // again on each growth step would make long records quadratic.
+        let scan_start = slab.len();
         while slab.len() < target {
             let to_read = (target - slab.len()).min(read_buf.len());
             match reader.read(&mut read_buf[..to_read]) {
@@ -327,8 +330,8 @@ pub(crate) fn read_delimited_slab_bounded<R: Read>(
         }
 
         // Split on the last delimiter so neither a record nor a UTF-8 sequence crosses slabs.
-        if let Some(last_delim) = crate::matcher::simd::rfind_byte(slab, delimiter) {
-            let split_at = last_delim + 1;
+        if let Some(last_delim) = crate::matcher::simd::rfind_byte(&slab[scan_start..], delimiter) {
+            let split_at = scan_start + last_delim + 1;
             if split_at < slab.len() {
                 carry.extend_from_slice(&slab[split_at..]);
                 slab.truncate(split_at);

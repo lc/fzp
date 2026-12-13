@@ -1364,7 +1364,8 @@ while time.monotonic() - t0 < 5.0:
             pass
     if p.poll() is not None:
         break
-    if not keys_sent and time.monotonic() - t0 >= 0.2:
+    # Wait for the loaded list before navigating, including on slow CI hosts.
+    if not keys_sent and b"3/3" in buf:
         os.write(master, b"\x1b[B\r")
         keys_sent = True
 

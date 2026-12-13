@@ -75,7 +75,7 @@ impl<T> SegmentedCollector<T> {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct RareJumpAnchor {
+struct RareJumpAnchor {
     needle: u8,
     case_sensitive: bool,
     check_non_ascii: bool,
@@ -93,29 +93,78 @@ pub(super) struct EvalCtx<'a> {
 
 #[derive(Clone, Copy)]
 pub(super) struct SlabScanSpec<'a> {
-    pub delim: u8,
-    pub rare_anchor: Option<RareJumpAnchor>,
-    pub plan: &'a QueryPlan,
-    pub scheme: ScoreScheme,
-    pub needs_span: bool,
-    pub evaluator: &'a dyn PlanEvaluator,
+    config: &'a SearchConfig,
+    ctx: EvalCtx<'a>,
+    rare_anchor: Option<RareJumpAnchor>,
+}
+
+impl<'a> SlabScanSpec<'a> {
+    pub(super) fn new(
+        plan: &'a QueryPlan,
+        config: &'a SearchConfig,
+        evaluator: &'a dyn PlanEvaluator,
+        tiebreaks: &[TiebreakCriterion],
+    ) -> Self {
+        let ctx = EvalCtx {
+            plan,
+            scheme: config.scheme,
+            evaluator,
+            needs_pathname: tiebreaks.contains(&TiebreakCriterion::Pathname),
+            trim_begin: tiebreaks.contains(&TiebreakCriterion::Begin)
+                || tiebreaks.contains(&TiebreakCriterion::End),
+            needs_span: needs_match_span(tiebreaks),
+        };
+        let rare_anchor = if config.has_line_transforms() {
+            None
+        } else {
+            pick_rare_jump_anchor(plan, config.delimiter)
+        };
+        Self {
+            config,
+            ctx,
+            rare_anchor,
+        }
+    }
+
+    pub(super) fn worker(self) -> SlabWorker<'a> {
+        let scratch = if self.config.has_line_transforms() {
+            SlabScratch::Transformed(TransformScratch::new())
+        } else {
+            SlabScratch::Raw(FastScanScratch::new())
+        };
+        SlabWorker {
+            spec: self,
+            scratch,
+        }
+    }
+}
+
+enum SlabScratch {
+    Raw(FastScanScratch),
+    Transformed(TransformScratch),
+}
+
+/// One reusable set of scoring buffers per worker, shared across consecutive slabs.
+pub(super) struct SlabWorker<'a> {
+    spec: SlabScanSpec<'a>,
+    scratch: SlabScratch,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct ItemLoc {
+struct ItemLoc {
     pub item_index: u32,
     pub slab_id: u32,
     pub offset: u32,
 }
 
-pub(super) struct FastScanScratch {
+struct FastScanScratch {
     scratch: MatcherScratch,
     lines_buf: Vec<(u32, u32, bool)>,
     batch_out: Vec<(usize, TermMatch)>,
 }
 
 impl FastScanScratch {
-    pub(super) fn new() -> Self {
+    fn new() -> Self {
         Self {
             scratch: MatcherScratch::with_capacity(256),
             lines_buf: Vec::with_capacity(LINE_MICRO_BATCH),
@@ -146,7 +195,7 @@ impl TransformScratch {
 
 /// Picks an ultra-rare required byte from a single-term positive ASCII clause so
 /// scanning can jump across non-matching regions without splitting every line.
-pub(super) fn pick_rare_jump_anchor(plan: &QueryPlan, delim: u8) -> Option<RareJumpAnchor> {
+fn pick_rare_jump_anchor(plan: &QueryPlan, delim: u8) -> Option<RareJumpAnchor> {
     let mut best: Option<(u8, RareJumpAnchor)> = None;
 
     for clause in &plan.clauses {
@@ -221,7 +270,7 @@ pub(super) fn needs_match_span(tiebreaks: &[TiebreakCriterion]) -> bool {
 }
 
 #[inline]
-pub(super) fn make_scored_item(
+fn make_scored_item(
     line: &[u8],
     is_ascii: bool,
     tm: TermMatch,
@@ -250,89 +299,113 @@ pub(super) fn make_scored_item(
     }
 }
 
-/// Scans `[start..end)` of `slab`, emitting each matched line to `push_item`.
-/// Uses rare-byte jumping when a sound anchor exists, otherwise fuses delimiter
-/// and ASCII scanning with batched evaluation.
-#[inline]
-pub(super) fn scan_slab_range<T, FPush>(
-    slab: &[u8],
-    start: usize,
-    end: usize,
-    spec: &SlabScanSpec<'_>,
-    bufs: &mut FastScanScratch,
-    collector: &mut SegmentedCollector<T>,
-    mut push_item: FPush,
-) where
-    FPush: FnMut(u32, &[u8], bool, TermMatch, &mut SegmentedCollector<T>),
-{
-    if let Some(anchor) = spec.rare_anchor {
-        let mut pos = start;
-        while pos < end {
-            let Some(rel) = find_byte_or_non_ascii(
-                &slab[pos..end],
-                anchor.needle,
-                anchor.case_sensitive,
-                anchor.check_non_ascii,
-            ) else {
-                break;
-            };
-            let hit = pos + rel;
-            let line_start = match rfind_byte(&slab[pos..hit], spec.delim) {
-                Some(r) => pos + r + 1,
-                None => pos,
-            };
-            let line_end = match find_byte(&slab[hit..end], spec.delim) {
-                Some(r) => hit + r,
-                None => end,
-            };
-            let line = &slab[line_start..line_end];
-            let line_ascii = is_all_ascii(line);
-            if let Some(tm) = spec.evaluator.eval_plan_hint(
-                spec.plan,
-                line,
-                spec.scheme,
-                line_ascii,
-                spec.needs_span,
-                &mut bufs.scratch,
-            ) {
-                push_item(line_start as u32, line, line_ascii, tm, collector);
+impl SlabWorker<'_> {
+    /// Scans a record-aligned slice. Offsets refer to the original raw slab
+    /// even when fields or ANSI escapes change the text used for scoring.
+    pub(super) fn scan_range(
+        &mut self,
+        slab: &[u8],
+        base_offset: u32,
+        slab_id: u32,
+    ) -> SegmentedCollector<ScoredItem> {
+        let spec = &self.spec;
+        let ctx = &spec.ctx;
+        let bufs = match &mut self.scratch {
+            SlabScratch::Raw(bufs) => bufs,
+            SlabScratch::Transformed(bufs) => {
+                return bufs.scan_range(slab, base_offset, slab_id, ctx, spec.config);
             }
-            pos = if line_end < end { line_end + 1 } else { end };
-        }
-        return;
-    }
+        };
+        let mut collector = SegmentedCollector::new();
+        let mut local_rank: u32 = 0;
+        let mut push_item = |off, line: &[u8], is_ascii, tm| {
+            collector.push(make_scored_item(
+                line,
+                is_ascii,
+                tm,
+                ctx.needs_pathname,
+                ctx.trim_begin,
+                ItemLoc {
+                    item_index: local_rank,
+                    slab_id,
+                    offset: base_offset.saturating_add(off),
+                },
+            ));
+            local_rank = local_rank.saturating_add(1);
+        };
 
-    let mut pos = start;
-    while pos < end {
-        bufs.lines_buf.clear();
-        while pos < end && bufs.lines_buf.len() < LINE_MICRO_BATCH {
-            let (rel_opt, is_ascii) = find_delim_and_ascii_16(&slab[pos..end], spec.delim);
-            let line_end = match rel_opt {
-                Some(rel) => pos + rel,
-                None => end,
-            };
-            bufs.lines_buf
-                .push((pos as u32, (line_end - pos) as u32, is_ascii));
-            pos = if line_end < end { line_end + 1 } else { end };
+        let end = slab.len();
+        let delim = spec.config.delimiter;
+        if let Some(anchor) = spec.rare_anchor {
+            let mut pos = 0;
+            while pos < end {
+                let Some(rel) = find_byte_or_non_ascii(
+                    &slab[pos..end],
+                    anchor.needle,
+                    anchor.case_sensitive,
+                    anchor.check_non_ascii,
+                ) else {
+                    break;
+                };
+                let hit = pos + rel;
+                let line_start = match rfind_byte(&slab[pos..hit], delim) {
+                    Some(r) => pos + r + 1,
+                    None => pos,
+                };
+                let line_end = match find_byte(&slab[hit..end], delim) {
+                    Some(r) => hit + r,
+                    None => end,
+                };
+                let line = &slab[line_start..line_end];
+                let line_ascii = is_all_ascii(line);
+                if let Some(tm) = ctx.evaluator.eval_plan_hint(
+                    ctx.plan,
+                    line,
+                    ctx.scheme,
+                    line_ascii,
+                    ctx.needs_span,
+                    &mut bufs.scratch,
+                ) {
+                    push_item(line_start as u32, line, line_ascii, tm);
+                }
+                pos = if line_end < end { line_end + 1 } else { end };
+            }
+            return collector;
         }
-        bufs.batch_out.clear();
-        spec.evaluator.eval_lines_batch(
-            spec.plan,
-            LineBatch {
-                slab,
-                lines: &bufs.lines_buf,
-            },
-            spec.scheme,
-            spec.needs_span,
-            &mut bufs.scratch,
-            &mut bufs.batch_out,
-        );
-        for &(lidx, tm) in &bufs.batch_out {
-            let (off, len, is_ascii) = bufs.lines_buf[lidx];
-            let st = off as usize;
-            let line = &slab[st..st + len as usize];
-            push_item(off, line, is_ascii, tm, collector);
+
+        let mut pos = 0;
+        while pos < end {
+            bufs.lines_buf.clear();
+            while pos < end && bufs.lines_buf.len() < LINE_MICRO_BATCH {
+                let (rel_opt, is_ascii) = find_delim_and_ascii_16(&slab[pos..end], delim);
+                let line_end = match rel_opt {
+                    Some(rel) => pos + rel,
+                    None => end,
+                };
+                bufs.lines_buf
+                    .push((pos as u32, (line_end - pos) as u32, is_ascii));
+                pos = if line_end < end { line_end + 1 } else { end };
+            }
+            bufs.batch_out.clear();
+            ctx.evaluator.eval_lines_batch(
+                ctx.plan,
+                LineBatch {
+                    slab,
+                    lines: &bufs.lines_buf,
+                },
+                ctx.scheme,
+                ctx.needs_span,
+                &mut bufs.scratch,
+                &mut bufs.batch_out,
+            );
+            for &(lidx, tm) in &bufs.batch_out {
+                let (off, len, is_ascii) = bufs.lines_buf[lidx];
+                let st = off as usize;
+                let line = &slab[st..st + len as usize];
+                push_item(off, line, is_ascii, tm);
+            }
         }
+        collector
     }
 }
 
@@ -404,27 +477,27 @@ where
         .collect()
 }
 
-/// Dispatches `scan_range` across `slab` using dynamic work-stealing, returning
-/// non-empty chunk block lists in input chunk order.
-pub(super) fn scan_slab_parallel<T, FScan>(
+/// Splits a corpus slab into record-aligned ranges for the same workers used by pipes.
+pub(super) fn scan_slab_parallel(
     slab: &[u8],
-    delim: u8,
+    base_offset: u32,
+    slab_id: u32,
+    spec: SlabScanSpec<'_>,
     threads: usize,
-    scan_range: FScan,
-) -> Vec<Vec<Vec<T>>>
-where
-    T: Send,
-    FScan: Fn(usize, usize, &mut FastScanScratch, &mut SegmentedCollector<T>) + Sync,
-{
+) -> Vec<Vec<Vec<ScoredItem>>> {
     run_work_stealing_ranges(
         slab,
-        delim,
+        spec.config.delimiter,
         threads,
-        FastScanScratch::new,
-        |start, end, state| {
-            let mut collector = SegmentedCollector::<T>::new();
-            scan_range(start, end, state, &mut collector);
-            collector.into_blocks()
+        || spec.worker(),
+        |start, end, worker| {
+            worker
+                .scan_range(
+                    &slab[start..end],
+                    base_offset.saturating_add(start as u32),
+                    slab_id,
+                )
+                .into_blocks()
         },
     )
 }
@@ -609,46 +682,41 @@ fn eval_line_transformed(
     })
 }
 
-/// Work-stealing parallel scan for slabs when `--ansi`, `--nth`, or `--with-nth`
-/// transforms are enabled.
-pub(super) fn scan_slab_parallel_transformed(
-    slab: &[u8],
-    base_offset: u32,
-    slab_id: u32,
-    ctx: &EvalCtx<'_>,
-    config: &SearchConfig,
-    threads: usize,
-) -> Vec<Vec<Vec<ScoredItem>>> {
-    let delim = config.delimiter;
-    run_work_stealing_ranges(
-        slab,
-        delim,
-        threads,
-        TransformScratch::new,
-        |start, end, scratch| {
-            let mut collector = SegmentedCollector::<ScoredItem>::new();
-            let mut local_rank: u32 = 0;
-            let mut pos = start;
-            while pos < end {
-                let line_end = match find_byte(&slab[pos..end], delim) {
-                    Some(rel) => pos + rel,
-                    None => end,
-                };
-                let raw = &slab[pos..line_end];
-                let loc = ItemLoc {
-                    item_index: local_rank,
-                    slab_id,
-                    offset: base_offset.saturating_add(pos as u32),
-                };
-                if let Some(item) = eval_line_transformed(raw, ctx, config, scratch, loc) {
-                    collector.push(item);
-                    local_rank = local_rank.saturating_add(1);
-                }
-                pos = if line_end < end { line_end + 1 } else { end };
+impl TransformScratch {
+    fn scan_range(
+        &mut self,
+        slab: &[u8],
+        base_offset: u32,
+        slab_id: u32,
+        ctx: &EvalCtx<'_>,
+        config: &SearchConfig,
+    ) -> SegmentedCollector<ScoredItem> {
+        let mut collector = SegmentedCollector::new();
+        let mut local_rank: u32 = 0;
+        let mut pos = 0;
+        while pos < slab.len() {
+            let line_end = match find_byte(&slab[pos..], config.delimiter) {
+                Some(rel) => pos + rel,
+                None => slab.len(),
+            };
+            let loc = ItemLoc {
+                item_index: local_rank,
+                slab_id,
+                offset: base_offset.saturating_add(pos as u32),
+            };
+            if let Some(item) = eval_line_transformed(&slab[pos..line_end], ctx, config, self, loc)
+            {
+                collector.push(item);
+                local_rank = local_rank.saturating_add(1);
             }
-            collector.into_blocks()
-        },
-    )
+            pos = if line_end < slab.len() {
+                line_end + 1
+            } else {
+                line_end
+            };
+        }
+        collector
+    }
 }
 
 fn score_span_slice_transformed(

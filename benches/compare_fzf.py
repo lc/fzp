@@ -12,6 +12,7 @@ Methodology:
   `--bind load:accept` for both piped stdin and live directory walks.
 """
 
+from contextlib import contextmanager
 import os
 import platform
 import re
@@ -79,79 +80,95 @@ def drain_stream(stream) -> int:
         total += len(chunk)
 
 
+def run_pipe(cmd, stdin_path, *, capture=False):
+    """Exercises the same streaming input path for timing and output verification."""
+    with subprocess.Popen(["cat", stdin_path], stdout=subprocess.PIPE) as producer:
+        with subprocess.Popen(
+            cmd,
+            stdin=producer.stdout,
+            stdout=subprocess.PIPE,
+            stderr=None if capture else subprocess.DEVNULL,
+            env=BENCH_ENV,
+        ) as proc:
+            producer.stdout.close()
+            if capture:
+                output = proc.stdout.read()
+            else:
+                drain_stream(proc.stdout)
+                output = None
+            rc = proc.wait()
+        check_filter_exit(cmd, rc)
+        if producer.wait() != 0:
+            raise RuntimeError(f"failed to pipe {stdin_path!r} into {cmd!r}")
+    return subprocess.CompletedProcess(cmd, rc, stdout=output)
+
+
 def bench_pipe(cmd, stdin_path: str, runs: int = 3) -> float:
     times = []
     for _ in range(runs):
         t0 = time.perf_counter()
-        producer = subprocess.Popen(["cat", stdin_path], stdout=subprocess.PIPE)
-        proc = subprocess.Popen(
-            cmd,
-            stdin=producer.stdout,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env=BENCH_ENV,
-        )
-        producer.stdout.close()
-        drain_stream(proc.stdout)
-        rc = proc.wait()
-        producer.wait()
-        check_filter_exit(cmd, rc)
+        run_pipe(cmd, stdin_path)
         times.append((time.perf_counter() - t0) * 1000.0)
     times.sort()
     return times[len(times) // 2]
+
+
+@contextmanager
+def filter_stdin(path):
+    """Use a regular file for mmap tests and terminal stdin for live walks.
+
+    fzf reads candidates from non-terminal stdin even with --walker-root.
+    In a noninteractive benchmark that would silently benchmark an empty list.
+    """
+    if path is not None:
+        with open(path, "rb") as source:
+            yield source
+        return
+
+    master, slave = os.openpty()
+    try:
+        yield slave
+    finally:
+        os.close(slave)
+        os.close(master)
 
 
 def bench_redirect(cmd, stdin_path=None, runs: int = 3) -> float:
     times = []
     for _ in range(runs):
-        t0 = time.perf_counter()
-        if stdin_path:
-            with open(stdin_path, "rb") as fin:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdin=fin,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    env=BENCH_ENV,
-                )
-                drain_stream(proc.stdout)
-                rc = proc.wait()
-        else:
-            proc = subprocess.Popen(
+        with filter_stdin(stdin_path) as source:
+            t0 = time.perf_counter()
+            with subprocess.Popen(
                 cmd,
+                stdin=source,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 env=BENCH_ENV,
-            )
-            drain_stream(proc.stdout)
-            rc = proc.wait()
-        check_filter_exit(cmd, rc)
-        times.append((time.perf_counter() - t0) * 1000.0)
+            ) as proc:
+                drain_stream(proc.stdout)
+                check_filter_exit(cmd, proc.wait())
+            times.append((time.perf_counter() - t0) * 1000.0)
     times.sort()
     return times[len(times) // 2]
 
 
-def check_parity(fzp, fzf, args, stdin_path=None, exact_order=True):
-    if stdin_path:
-        with open(stdin_path, "rb") as f1:
-            fo = subprocess.run([fzf] + args, stdin=f1, stdout=subprocess.PIPE, env=BENCH_ENV)
-        with open(stdin_path, "rb") as f2:
-            ro = subprocess.run([fzp] + args, stdin=f2, stdout=subprocess.PIPE, env=BENCH_ENV)
+def check_parity(fzp, fzf, args, stdin_path=None, exact_order=True, *, use_pipe=False):
+    if use_pipe:
+        fo = run_pipe([fzf] + args, stdin_path, capture=True)
+        ro = run_pipe([fzp] + args, stdin_path, capture=True)
     else:
-        fo = subprocess.run([fzf] + args, stdout=subprocess.PIPE, env=BENCH_ENV)
-        ro = subprocess.run([fzp] + args, stdout=subprocess.PIPE, env=BENCH_ENV)
+        with filter_stdin(stdin_path) as source:
+            fo = subprocess.run([fzf] + args, stdin=source, stdout=subprocess.PIPE, env=BENCH_ENV)
+        with filter_stdin(stdin_path) as source:
+            ro = subprocess.run([fzp] + args, stdin=source, stdout=subprocess.PIPE, env=BENCH_ENV)
 
     check_filter_exit([fzf] + args, fo.returncode)
     check_filter_exit([fzp] + args, ro.returncode)
 
     if exact_order:
         ok = fo.stdout == ro.stdout and fo.returncode == ro.returncode
-        return (
-            ok,
-            f"EXACT ({fo.stdout.count(b'\n')} lines)"
-            if ok
-            else f"DIFF(rc={fo.returncode}/{ro.returncode})",
-        )
+        lines = fo.stdout.count(b"\n")
+        return ok, f"EXACT ({lines} lines)" if ok else f"DIFF(rc={fo.returncode}/{ro.returncode})"
     fset = set(fo.stdout.splitlines())
     rset = set(ro.stdout.splitlines())
     ok = fset == rset and fo.returncode == ro.returncode
@@ -234,100 +251,175 @@ def bench_interactive_pty(bin_path: str, args, stdin_path=None, runs: int = 3):
     return times[len(times) // 2], last_out
 
 
-def bench_interactive_typing_pty(
-    bin_path: str,
-    extra_args,
-    stdin_path: str,
-    total_lines: int,
-    key_seq,
-    delay_s: float,
-    final_count: int,
-    runs: int = 3,
-):
-    """Wait for corpus load on a real PTY, type `key_seq`, and measure net compute to settled frame."""
-    import fcntl
-    import pty
+TYPING_RUNS = 21
+# Both tools finish a draw by showing the cursor. Split before stripping CSI
+# codes since a PTY read can cut through any escape, prompt, or numeric field.
+DRAW_END = b"\x1b[?25h"
+PROMPT = re.compile(rb"(?:^|\r)> ([^ \r]*)(?=[ \r])")
+# fzp paints the prompt and padded info row together. fzf repaints the
+# info row independently after a carriage return, with two leading spaces.
+INFO = re.compile(rb"(?:^> [^ \r]* +|\r  )([\d,]+)/([\d,]+) (?!\[walking\.\.\.\])")
+
+
+def typing_latency_ms(fd, key_seq, delay_s, final_query, final_count, total, deadline):
+    """Measure the final input write through receipt of its complete result draw.
+
+    The scripted ASCII edits reach final_query only on the last write. If an
+    unchanged count is shown just once alongside the prompt, the PTY cannot
+    distinguish an echo from a completed search. Fail instead of timing it.
+    """
     import select
+
+    keys = key_seq if delay_s else [b"".join(key_seq)]
+    next_key = 0
+    due = None
+    sent = None
+    echoed = False
+    last_count = None
+    pending = b""
+    while True:
+        now = time.perf_counter()
+        if now >= deadline:
+            raise TimeoutError(f"PTY timed out for {final_query!r}, last count {last_count}")
+        if due is not None and now >= due:
+            key = keys[next_key]
+            written_at = time.perf_counter()
+            if os.write(fd, key) != len(key):
+                raise RuntimeError("short PTY write")
+            next_key += 1
+            if next_key == len(keys):
+                sent = written_at
+                due = None
+            else:
+                due = written_at + delay_s
+            continue
+
+        # Drain output between keystrokes so earlier draws cannot fill the PTY.
+        wake = deadline if due is None else min(deadline, due)
+        if not select.select([fd], [], [], wake - now)[0]:
+            continue
+        chunk = os.read(fd, 65_536)
+        received = time.perf_counter()
+        if not chunk:
+            raise RuntimeError(f"PTY closed before final result for {final_query!r}")
+        frames = (pending + chunk).split(DRAW_END)
+        pending = frames.pop()
+        for frame in frames:
+            plain = ANSI_CSI_RE.sub(b"", frame)
+            prompt = PROMPT.search(plain)
+            was_echoed = echoed
+            if sent is not None and prompt:
+                echoed = prompt[1] == final_query
+            counts = list(INFO.finditer(plain))
+            if not counts:
+                continue
+            info = counts[-1]
+            count, size = (int(n.replace(b",", b"")) for n in info.groups())
+            if size != total:
+                continue
+            # A prompt echo may still show the previous results. If the count
+            # didn't change, require another draw after the final prompt.
+            fresh = was_echoed or (
+                prompt is not None and info.start(1) >= prompt.end() and count != last_count
+            )
+            last_count = count
+            if next_key == 0 and count == total:
+                due = received
+            elif echoed and fresh and count == final_count:
+                return (received - sent) * 1000.0
+
+
+def accept_selection(fd, proc, deadline):
+    """Drain the final terminal writes and the selection pipe before waiting."""
+    import errno
+    import select
+
+    os.write(fd, b"\r")
+    output = bytearray()
+    streams = [fd, proc.stdout.fileno()]
+    while streams:
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            raise TimeoutError(f"PTY timed out accepting {proc.args!r}")
+        for stream in select.select(streams, [], [], remaining)[0]:
+            try:
+                data = os.read(stream, 65_536)
+            except OSError as exc:
+                if stream != fd or exc.errno != errno.EIO:
+                    raise
+                data = b""  # Linux reports EIO when the PTY slave closes.
+            if not data:
+                streams.remove(stream)
+            elif stream != fd:
+                output.extend(data)
+    check_filter_exit(proc.args, proc.wait(timeout=deadline - time.perf_counter()))
+    return bytes(output).removesuffix(b"\n")
+
+
+def bench_interactive_typing_pty(
+    bin_path, extra_args, stdin_path, total_lines, key_seq, delay_s,
+    final_query, final_count, runs=TYPING_RUNS,
+):
+    """Return median and nearest-rank p95 in ms, plus the selected record."""
+    from contextlib import ExitStack
+    import fcntl
+    import math
+    import pty
+    import statistics
     import struct
     import termios
 
-    load_a = f"{total_lines}/{total_lines}".encode()
-    load_b = f"{total_lines:,}/{total_lines:,}".encode()
-    fin_a = f"{final_count}/{total_lines}".encode()
-    fin_b = f"{final_count:,}/{total_lines:,}".encode()
-    net_times = []
-    last_out = b""
-
+    times = []
+    selected = None
+    cmd = [bin_path] + extra_args
     for _ in range(runs):
-        master_fd, slave_fd = pty.openpty()
-        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+        with ExitStack() as children:
+            # Kill before Popen.__exit__ waits if either child gets stuck.
+            producer = children.enter_context(
+                subprocess.Popen(["cat", stdin_path], stdout=subprocess.PIPE)
+            )
+            children.callback(producer.kill)
+            master_fd, slave_fd = pty.openpty()
+            try:
+                with os.fdopen(slave_fd, "wb") as slave:
+                    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
 
-        def attach_ctty():
-            os.setsid()
-            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+                    def attach_ctty():
+                        os.setsid()
+                        fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
 
-        producer = subprocess.Popen(["cat", stdin_path], stdout=subprocess.PIPE)
-        proc = subprocess.Popen(
-            [bin_path] + extra_args,
-            stdin=producer.stdout,
-            stdout=subprocess.PIPE,
-            stderr=slave_fd,
-            preexec_fn=attach_ctty,
-            env=BENCH_ENV,
-        )
-        producer.stdout.close()
-        os.close(slave_fd)
+                    proc = children.enter_context(
+                        subprocess.Popen(
+                            cmd,
+                            stdin=producer.stdout,
+                            stdout=subprocess.PIPE,
+                            stderr=slave,
+                            preexec_fn=attach_ctty,
+                            env=BENCH_ENV,
+                        )
+                    )
+                    children.callback(proc.kill)
+                    producer.stdout.close()
 
-        tty_plain = b""
-        sent_t = None
-        settled_t = None
-        t0 = time.perf_counter()
-        try:
-            while True:
-                ready, _, _ = select.select([master_fd], [], [], 0.001)
-                if ready:
-                    try:
-                        chunk = os.read(master_fd, 65_536)
-                        if not chunk:
-                            break
-                        tty_plain += ANSI_CSI_RE.sub(b"", chunk)
-                        if sent_t is None and (load_a in tty_plain or load_b in tty_plain):
-                            tty_plain = b""
-                            sent_t = time.perf_counter()
-                            if delay_s <= 0.0:
-                                os.write(master_fd, b"".join(key_seq))
-                            else:
-                                for ch in key_seq:
-                                    os.write(master_fd, ch)
-                                    time.sleep(delay_s)
-                        elif (
-                            sent_t is not None
-                            and settled_t is None
-                            and (fin_a in tty_plain or fin_b in tty_plain)
-                        ):
-                            settled_t = time.perf_counter()
-                            os.write(master_fd, b"\r")
-                    except OSError:
-                        break
-                if proc.poll() is not None:
-                    break
-                if time.perf_counter() - t0 > 15.0:
-                    proc.kill()
-                    raise RuntimeError(f"PTY typing benchmark timed out: {bin_path} {extra_args}")
-            out = proc.stdout.read()
-            rc = proc.wait()
-            producer.wait()
-        finally:
-            os.close(master_fd)
+                deadline = time.perf_counter() + 15.0
+                latency = typing_latency_ms(
+                    master_fd, key_seq, delay_s, final_query.encode(), final_count,
+                    total_lines, deadline,
+                )
+                times.append(latency)
+                record = accept_selection(master_fd, proc, deadline)
+                if producer.wait(timeout=deadline - time.perf_counter()):
+                    raise RuntimeError(f"failed to pipe {stdin_path}")
+                if (proc.returncode == 0) != (final_count > 0):
+                    raise RuntimeError(f"unexpected match status for {cmd!r} and {final_query!r}")
+                if selected is not None and selected != record:
+                    raise RuntimeError(f"inconsistent selection for {cmd!r} and {final_query!r}")
+                selected = record
+            finally:
+                os.close(master_fd)
 
-        check_filter_exit([bin_path] + extra_args, rc)
-        assert settled_t is not None and sent_t is not None
-        sleep_ms = len(key_seq) * delay_s * 1000.0
-        net_times.append(max(0.0, (settled_t - sent_t) * 1000.0 - sleep_ms))
-        last_out = out.strip()
-
-    net_times.sort()
-    return net_times[len(net_times) // 2], last_out
+    times.sort()
+    return statistics.median(times), times[math.ceil(0.95 * runs) - 1], selected
 
 
 def measure_rusage(bin_path: str, args, time_flag: str, stdin_path=None, use_pipe: bool = False):
@@ -346,11 +438,11 @@ def measure_rusage(bin_path: str, args, time_flag: str, stdin_path=None, use_pip
         stderr = proc.stderr.read()
         rc = proc.wait()
         producer.wait()
-    elif stdin_path is not None:
-        with open(stdin_path, "rb") as fin:
+    else:
+        with filter_stdin(stdin_path) as source:
             proc = subprocess.Popen(
                 ["/usr/bin/time", time_flag, bin_path] + args,
-                stdin=fin,
+                stdin=source,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=BENCH_ENV,
@@ -358,16 +450,6 @@ def measure_rusage(bin_path: str, args, time_flag: str, stdin_path=None, use_pip
             drain_stream(proc.stdout)
             stderr = proc.stderr.read()
             rc = proc.wait()
-    else:
-        proc = subprocess.Popen(
-            ["/usr/bin/time", time_flag, bin_path] + args,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=BENCH_ENV,
-        )
-        drain_stream(proc.stdout)
-        stderr = proc.stderr.read()
-        rc = proc.wait()
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     check_filter_exit([bin_path] + args, rc)
@@ -440,12 +522,14 @@ def main():
         sys.exit(2)
 
     with tempfile.TemporaryDirectory(prefix="fzp_bench_") as tmp:
-        raw = subprocess.run(
-            [fzp, "--walker-root", root, "--filter", ""],
-            stdout=subprocess.PIPE,
-            check=True,
-            env=BENCH_ENV,
-        ).stdout
+        with filter_stdin(None) as source:
+            raw = subprocess.run(
+                [fzp, "--walker-root", root, "--filter", ""],
+                stdin=source,
+                stdout=subprocess.PIPE,
+                check=True,
+                env=BENCH_ENV,
+            ).stdout
         raw_lines = raw.splitlines(True)
         if not raw_lines:
             print(f"ERROR: no files found under {root}", file=sys.stderr)
@@ -493,7 +577,7 @@ def main():
         for label, args, corpus_path in pipe_cases:
             fm = bench_pipe([fzf] + args, corpus_path, runs=3)
             rm = bench_pipe([fzp] + args, corpus_path, runs=3)
-            ok, msg = check_parity(fzp, fzf, args, corpus_path, exact_order=True)
+            ok, msg = check_parity(fzp, fzf, args, corpus_path, use_pipe=True)
             all_ok &= ok
             print(f"{label:50s} | fzf={fm:6.1f}ms | fzp={rm:6.1f}ms | {fm/rm:5.2f}x | {msg}")
 
@@ -551,7 +635,7 @@ def main():
                     pmsg = "WALK_OK"
                 print(f"{label:50s} | fzf={fm:6.1f}ms | fzp={rm:6.1f}ms | {fm/rm:5.2f}x | {pmsg}")
 
-            print("\n=== 4b. INTERACTIVE TUI TYPING (real PTY, net compute to settled frame) ===")
+            print(f"\n=== 4b. INTERACTIVE TUI TYPING (last write to result draw, {TYPING_RUNS} runs) ===")
             seq_alt = [b"a", b"\x7f", b"e", b"\x7f", b"i", b"\x7f", b"o", b"\x7f", b"s"]
             seq_bs = [b"s", b"r", b"c", b"m", b"a", b"i", b"n"] + [b"\x7f"] * 7 + [b"l", b"i", b"b"]
             seq_burst = [bytes([b]) for b in b"libbinpy"]
@@ -572,25 +656,28 @@ def main():
                 ("20k x 4KB 'handler'+7xBS+'speciaz' (5ms)", [], p_long4k, 20_000, seq_long, 0.005, "speciaz"),
             ]:
                 with open(spath, "rb") as fin:
-                    ref_lines = subprocess.run(
+                    ref = subprocess.run(
                         [fzf] + extra + ["-f", final_q],
                         stdin=fin,
                         stdout=subprocess.PIPE,
                         env=BENCH_ENV,
-                        check=True,
-                    ).stdout.splitlines()
-                ref_cnt = len(ref_lines)
+                    )
+                check_filter_exit(ref.args, ref.returncode)
+                ref_lines = ref.stdout.splitlines()
                 ref_top = ref_lines[0] if ref_lines else b""
-                fm, fo = bench_interactive_typing_pty(fzf, extra, spath, total, seq, delay, ref_cnt, runs=3)
-                rm, ro = bench_interactive_typing_pty(fzp, extra, spath, total, seq, delay, ref_cnt, runs=3)
-                ok = ro == ref_top
+                case = extra, spath, total, seq, delay, final_q, len(ref_lines)
+                fm, fp95, fo = bench_interactive_typing_pty(fzf, *case)
+                rm, rp95, ro = bench_interactive_typing_pty(fzp, *case)
+                ok = ro == fo == ref_top
                 all_ok &= ok
-                pmsg = "SAME_TOP" if (ok and fo == ref_top) else ("FZP_OK" if ok else "TOP_DIFF")
-                ratio = (fm / rm) if rm > 0.05 else 0.0
-                print(f"{label:50s} | fzf={fm:6.1f}ms | fzp={rm:6.1f}ms | {ratio:5.2f}x | {pmsg}")
+                pmsg = "SAME_TOP" if ok else "TOP_DIFF"
+                print(
+                    f"{label:50s} | fzf p50={fm:6.2f}ms p95={fp95:6.2f}ms "
+                    f"| fzp p50={rm:6.2f}ms p95={rp95:6.2f}ms | {pmsg}"
+                )
 
         time_flag = "-l" if platform.system() == "Darwin" else "-v"
-        print(f"\n=== 5. PEAK RSS & CPU (/usr/bin/time {time_flag}, draining real stdout) ===")
+        print(f"\n=== 5. PEAK MEMORY & CPU (/usr/bin/time {time_flag}, draining real stdout) ===")
         for label, args, spath, use_pipe in [
             ("walk zzzznonexistent", ["--walker-root", root, "--filter", "zzzznonexistent"], None, False),
             ("pipe 1M srcmainrs", ["-f", "srcmainrs"], p_1m, True),
@@ -603,7 +690,7 @@ def main():
                 )
                 print(
                     f"{label:22s} [{tool_name}] | real={real_ms:5.0f}ms "
-                    f"usr={ru['user_s']:4.2f}s sys={ru['sys_s']:4.2f}s | peak={ru['peak_mb']:5.1f} MB"
+                    f"usr={ru['user_s']:4.2f}s sys={ru['sys_s']:4.2f}s | peak={ru['peak_mb']:5.1f} MiB"
                 )
 
         if not all_ok:

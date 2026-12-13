@@ -10,21 +10,18 @@ use crate::ports::MatcherScratch;
 
 use super::dp_core::{run_matrix_dp, run_rolling_dp};
 use super::scoring::{
-    bonus_boundary_white, bonus_lut, initial_class, max_possible_bonus, score_contiguous_bonuses,
-    score_equal_match, score_exact_boundary, BONUS_BOUNDARY, BONUS_FIRST_CHAR_MULTIPLIER,
-    I16_SAFE_PATTERN_LEN, MAX_TRACE_MATRIX_CELLS, SCORE_MATCH,
+    ascii_class_table, bonus_boundary_white, bonus_lut, initial_class, max_possible_bonus,
+    score_contiguous_bonuses, score_equal_match, score_exact_boundary, BONUS_BOUNDARY,
+    BONUS_FIRST_CHAR_MULTIPLIER, I16_SAFE_PATTERN_LEN, MAX_TRACE_MATRIX_CELLS, SCORE_MATCH,
 };
 
-fn decode_utf8_lossy_into(bytes: &[u8], chars: &mut Vec<char>, byte_offsets: &mut Vec<usize>) {
-    chars.clear();
-    byte_offsets.clear();
+fn decode_utf8_lossy_into(bytes: &[u8], mut push: impl FnMut(usize, char)) {
     let mut offset = 0usize;
     while offset < bytes.len() {
         match std::str::from_utf8(&bytes[offset..]) {
             Ok(valid) => {
                 for (rel, ch) in valid.char_indices() {
-                    chars.push(ch);
-                    byte_offsets.push(offset + rel);
+                    push(offset + rel, ch);
                 }
                 break;
             }
@@ -34,51 +31,72 @@ fn decode_utf8_lossy_into(bytes: &[u8], chars: &mut Vec<char>, byte_offsets: &mu
                     let valid = std::str::from_utf8(&bytes[offset..offset + valid_up_to])
                         .expect("Utf8Error::valid_up_to guarantees valid UTF-8 prefix");
                     for (rel, ch) in valid.char_indices() {
-                        chars.push(ch);
-                        byte_offsets.push(offset + rel);
+                        push(offset + rel, ch);
                     }
                     offset += valid_up_to;
                 }
                 let err_len = err.error_len().unwrap_or(bytes.len() - offset).max(1);
-                chars.push('\u{FFFD}');
-                byte_offsets.push(offset);
+                push(offset, char::REPLACEMENT_CHARACTER);
                 offset += err_len;
             }
         }
     }
-    // Sentinel end offset so character `i` spans `byte_offsets[i]..byte_offsets[i + 1]`.
-    byte_offsets.push(bytes.len());
 }
 
 fn prepare_unicode_scratch(
     text: &[u8],
     case_sensitive: bool,
     pre_fold_latin: bool,
-    scheme: ScoreScheme,
+    trace: bool,
     scratch: &mut MatcherScratch,
 ) {
-    decode_utf8_lossy_into(
-        text,
-        &mut scratch.text_chars,
-        &mut scratch.text_byte_offsets,
-    );
-    let n = scratch.text_chars.len();
-    scratch.norm_chars.clear();
-    scratch.norm_chars.reserve(n);
-    scratch.bonus_u.clear();
-    scratch.bonus_u.reserve(n);
-
-    let b_lut = bonus_lut(scheme);
-    let mut prev_cls = initial_class(scheme);
-    for &ch in &scratch.text_chars {
-        let norm = normalize_char_for_match(ch, case_sensitive, !pre_fold_latin);
-        scratch.norm_chars.push(norm);
-        let curr_cls = char_class_unicode(ch, scheme) as u8;
-        scratch
-            .bonus_u
-            .push(b_lut[((prev_cls as usize) << 3) | (curr_cls as usize)]);
-        prev_cls = curr_cls;
+    scratch.text_chars.clear();
+    scratch.text_byte_offsets.clear();
+    if trace {
+        decode_utf8_lossy_into(text, |offset, ch| {
+            scratch.text_chars.push(ch);
+            scratch.text_byte_offsets.push(offset);
+        });
+        scratch.text_byte_offsets.push(text.len());
+    } else {
+        decode_utf8_lossy_into(text, |_, ch| scratch.text_chars.push(ch));
     }
+    scratch.norm_chars.clear();
+    scratch.norm_chars.extend(
+        scratch
+            .text_chars
+            .iter()
+            .map(|&ch| normalize_char_for_match(ch, case_sensitive, !pre_fold_latin)),
+    );
+}
+
+/// Stores bonuses relative to the scoring window. Its first character still
+/// depends on the preceding original character, including case and accents.
+fn prepare_bonuses(scratch: &mut MatcherScratch, scheme: ScoreScheme, start: usize, end: usize) {
+    let b_lut = bonus_lut(scheme);
+    // Even a Unicode line can be mostly ASCII. Reuse the scoring table for those characters.
+    let ascii_classes = ascii_class_table(scheme);
+    let class = |ch: char| {
+        if ch.is_ascii() {
+            ascii_classes[ch as usize]
+        } else {
+            char_class_unicode(ch, scheme) as u8
+        }
+    };
+    let mut prev_cls = if start == 0 {
+        initial_class(scheme)
+    } else {
+        class(scratch.text_chars[start - 1])
+    };
+    scratch.bonus_u.clear();
+    scratch
+        .bonus_u
+        .extend(scratch.text_chars[start..end].iter().map(|&ch| {
+            let curr_cls = class(ch);
+            let bonus = b_lut[((prev_cls as usize) << 3) | (curr_cls as usize)];
+            prev_cls = curr_cls;
+            bonus
+        }));
 }
 
 /// Asymmetric character match matching `fzf 0.70.0`:
@@ -132,12 +150,22 @@ pub(super) fn match_term_unicode(
     let pre_fold_latin = term.is_ascii && !literal;
     let fold_ascii_pat = !term.is_ascii && !literal;
 
-    prepare_unicode_scratch(text, term.case_sensitive, pre_fold_latin, scheme, scratch);
+    prepare_unicode_scratch(
+        text,
+        term.case_sensitive,
+        pre_fold_latin,
+        out_positions.is_some(),
+        scratch,
+    );
     let n = scratch.norm_chars.len();
     if m > n {
         return None;
     }
 
+    // Multi-character fuzzy matching first narrows the window by subsequence search.
+    if term.kind != TermKind::Fuzzy || m == 1 {
+        prepare_bonuses(scratch, scheme, 0, n);
+    }
     match term.kind {
         TermKind::Fuzzy => {
             fuzzy_match_v2_unicode(pat, scheme, forward, fold_ascii_pat, scratch, out_positions)
@@ -243,9 +271,10 @@ fn fuzzy_match_v2_unicode(
         }
     }
 
+    prepare_bonuses(scratch, scheme, sidx, eidx + 1);
     let w = eidx - sidx + 1;
     if w == m {
-        let score = score_contiguous_bonuses(&scratch.bonus_u, sidx, m);
+        let score = score_contiguous_bonuses(&scratch.bonus_u, 0, m);
         return Some(finish_contiguous_unicode(
             scratch,
             sidx,
@@ -354,7 +383,7 @@ fn dp_unicode_rolling_i16(
         sidx,
         w,
         forward,
-        &scratch.bonus_u[sidx..sidx + w],
+        &scratch.bonus_u,
         &scratch.f_idx[..m],
         &scratch.l_idx[..m],
         &mut scratch.h_row[..w],
@@ -387,7 +416,7 @@ fn dp_unicode_rolling_i32(
         sidx,
         w,
         forward,
-        &scratch.bonus_u[sidx..sidx + w],
+        &scratch.bonus_u,
         &scratch.f_idx[..m],
         &scratch.l_idx[..m],
         &mut h_row,
@@ -425,7 +454,7 @@ fn dp_unicode_matrix_i16(
         sidx,
         w,
         forward,
-        &scratch.bonus_u[sidx..sidx + w],
+        &scratch.bonus_u,
         &scratch.f_idx[..m],
         &scratch.l_idx[..m],
         &mut scratch.h_matrix[..total],
@@ -456,7 +485,7 @@ fn dp_unicode_matrix_i32(
         sidx,
         w,
         forward,
-        &scratch.bonus_u[sidx..sidx + w],
+        &scratch.bonus_u,
         &scratch.f_idx[..m],
         &scratch.l_idx[..m],
         &mut h_mat,

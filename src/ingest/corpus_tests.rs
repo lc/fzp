@@ -483,6 +483,20 @@ fn read_only_mmap_maps_multipage_file_accurately() {
 }
 
 #[test]
+fn growing_slab_splits_after_last_complete_record_and_preserves_carry() {
+    let mut reader = Cursor::new(b"cdefghij\0k\0more");
+    let mut slab = b"ab".to_vec();
+    let mut carry = Vec::new();
+    let mut buf = [0; 3];
+    let eof = read_delimited_slab_bounded(&mut reader, 0, 8, 32, &mut buf, &mut slab, &mut carry)
+        .unwrap();
+    assert!(!eof);
+    assert_eq!(slab, b"abcdefghij\0k\0");
+    assert_eq!(carry, b"mor");
+    assert_eq!(&reader.get_ref()[reader.position() as usize..], b"e");
+}
+
+#[test]
 fn read_delimited_slab_rejects_oversized_single_record_and_accepts_exact_limit() {
     let mut read_buf = [0u8; 8];
 
